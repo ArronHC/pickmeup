@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState, useEffect } from 'react';
 
 interface ConfirmDialogProps {
   isOpen: boolean;
@@ -21,12 +21,32 @@ const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   onConfirm,
   onCancel,
 }) => {
-  if (!isOpen) return null;
+  const [rendered, setRendered] = useState(isOpen);
+  const [closing, setClosing] = useState(false);
+
+  useEffect(() => {
+    if (isOpen) {
+      setRendered(true);
+      setClosing(false);
+      return;
+    }
+    if (!rendered) return;
+    setClosing(true);
+    const timer = window.setTimeout(() => {
+      setRendered(false);
+      setClosing(false);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [isOpen, rendered]);
+
+  if (!rendered) return null;
 
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center">
+    <div className="fixed inset-0 z-[60] flex items-center justify-center px-6">
       <div
-        className="absolute inset-0 bg-black/45 dark:bg-black/65 animate-fade-in"
+        className={`absolute inset-0 bg-black/45 dark:bg-black/65 ${
+          closing ? 'animate-fade-out' : 'animate-fade-in'
+        }`}
         onClick={onCancel}
       />
 
@@ -34,9 +54,11 @@ const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         role="alertdialog"
         aria-modal="true"
         aria-labelledby="confirm-dialog-title"
-        className="relative w-[280px] bg-white dark:bg-slate-800 rounded-2xl overflow-hidden shadow-2xl animate-dialog-pop"
+        className={`relative w-[290px] bg-white dark:bg-slate-800 rounded-2xl overflow-hidden shadow-2xl border border-slate-100 dark:border-slate-700 ${
+          closing ? 'animate-dialog-out' : 'animate-dialog-pop'
+        }`}
       >
-        <div className="px-4 pt-5 pb-4 text-center">
+        <div className="px-5 pt-5 pb-4 text-center">
           <h3
             id="confirm-dialog-title"
             className="text-[17px] font-semibold text-slate-900 dark:text-white leading-snug"
@@ -54,7 +76,7 @@ const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           <button
             type="button"
             onClick={onCancel}
-            className="flex-1 py-3 text-[16px] font-normal text-blue-600 dark:text-blue-400 active:bg-slate-100 dark:active:bg-slate-700/60 transition-colors"
+            className="flex-1 py-3 text-[15px] font-medium text-slate-600 dark:text-slate-300 active:bg-slate-100 dark:active:bg-slate-700/60 transition-colors"
           >
             {cancelLabel}
           </button>
@@ -64,7 +86,7 @@ const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           <button
             type="button"
             onClick={onConfirm}
-            className={`flex-1 py-3 text-[16px] font-semibold active:bg-slate-100 dark:active:bg-slate-700/60 transition-colors ${
+            className={`flex-1 py-3 text-[15px] font-semibold active:bg-slate-100 dark:active:bg-slate-700/60 transition-colors ${
               confirmVariant === 'danger'
                 ? 'text-rose-600 dark:text-rose-400'
                 : 'text-blue-600 dark:text-blue-400'

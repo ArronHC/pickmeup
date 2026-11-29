@@ -37,6 +37,7 @@ export interface SmsReaderPlugin {
   getAutoImportedPackages(): Promise<{ packages: AutoImportedPackage[] }>;
   clearAutoImportedPackages(options?: { ids?: string[] }): Promise<{ cleared: number }>;
   setSystemBarStyle(options: { dark: boolean }): Promise<void>;
+  copyText(options: { text: string }): Promise<{ copied: boolean }>;
 }
 
 const SmsReader = registerPlugin<SmsReaderPlugin>('SmsReader');
@@ -81,4 +82,49 @@ export const extractPickupCodesPreview = (body: string): string[] => {
     return [];
   }
   return extractPickupCodesFromAnyText(body);
+};
+
+/** 跨平台可靠复制：Android 原生优先走系统 ClipboardManager，失败时依次降级 Web API 与 execCommand */
+export const copyTextReliably = async (text: string): Promise<boolean> => {
+  if (!text) return false;
+
+  if (isNativePlatform()) {
+    try {
+      const res = await SmsReader.copyText({ text });
+      if (res?.copied) {
+        return true;
+      }
+    } catch (error) {
+      console.warn('原生剪贴板复制失败，尝试 Web 降级', error);
+    }
+  }
+
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Android WebView 常见 NotAllowedError，继续降级到 execCommand
+    }
+  }
+
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-9999px';
+    textarea.style.left = '-9999px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, textarea.value.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch (error) {
+    console.error('文本复制失败', error);
+    return false;
+  }
 };

@@ -14,8 +14,8 @@ const CourierBadge: React.FC<CourierBadgeProps> = ({ courier, size = 'md' }) => 
 
   return (
     <div
-      className={`${boxSize} flex items-center justify-center overflow-hidden flex-shrink-0 shadow-sm ring-1 ring-black/5 dark:ring-white/10 ${
-        meta.icon ? 'bg-white dark:bg-slate-800' : meta.badgeClass
+      className={`${boxSize} flex items-center justify-center overflow-hidden flex-shrink-0 shadow-sm ring-1 ring-black/5 dark:ring-white/15 ${
+        meta.icon ? 'bg-white dark:bg-white/95' : meta.badgeClass
       }`}
       aria-hidden="true"
     >

@@ -1,7 +1,10 @@
 package com.pickmeup.assistant;
 
 import android.Manifest;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -184,6 +187,30 @@ public class SmsReaderPlugin extends Plugin {
             }
             call.resolve();
         });
+    }
+
+    @PluginMethod
+    public void copyText(PluginCall call) {
+        String text = call.getString("text", "");
+        if (text == null || text.isEmpty()) {
+            call.reject("Text is empty");
+            return;
+        }
+        try {
+            ClipboardManager clipboard =
+                (ClipboardManager) getContext().getSystemService(Context.CLIPBOARD_SERVICE);
+            if (clipboard == null) {
+                call.reject("Clipboard service unavailable");
+                return;
+            }
+            ClipData clip = ClipData.newPlainText("取件码", text);
+            clipboard.setPrimaryClip(clip);
+            JSObject result = new JSObject();
+            result.put("copied", true);
+            call.resolve(result);
+        } catch (Exception e) {
+            call.reject("Failed to copy: " + e.getMessage());
+        }
     }
 
     private List<JSObject> readSmsMessages(int limit, long sinceTime) {

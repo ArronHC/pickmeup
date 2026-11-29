@@ -1,5 +1,6 @@
 import React, { useState, useMemo, useRef, useEffect, memo } from 'react';
 import { PackageData } from '../types';
+import BottomSheet from './BottomSheet';
 
 interface PickupHeatmapModalProps {
   isOpen: boolean;
@@ -165,8 +166,6 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
     };
   }, [packages.length, packagesMap]);
 
-  if (!isOpen) return null;
-
   const selectedPackages = selectedDate ? packagesMap.get(selectedDate) || [] : [];
   const selectedDateDisplay = selectedDate
     ? (() => {
@@ -176,18 +175,8 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
     : '';
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center">
-      <div
-        className="absolute inset-0 bg-black/45 dark:bg-black/65 animate-fade-in"
-        onClick={onClose}
-      />
-
-      <div className="relative w-full max-w-lg sheet-surface rounded-t-[24px] shadow-2xl pb-safe animate-sheet-up">
-        <div className="flex justify-center pt-3 pb-2" onClick={onClose}>
-          <div className="w-10 h-1 bg-slate-300 dark:bg-slate-700 rounded-full" />
-        </div>
-
-        <div className="px-5 pb-4 flex items-center justify-between">
+    <BottomSheet isOpen={isOpen} onClose={onClose}>
+      <div className="px-5 pb-4 flex items-center justify-between">
           <div>
             <h2 className="text-lg font-bold text-slate-900 dark:text-white">取件频次统计</h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
@@ -337,8 +326,7 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </BottomSheet>
   );
 };
 

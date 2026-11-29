@@ -4,12 +4,12 @@
 
 @layer base {
   :root {
-    --ios-bg-light: #F4F5F7;
+    --ios-bg-light: #F3F5F9;
     --ios-bg-dark: #090D16;
   }
 
   body {
-    @apply antialiased text-slate-900 bg-[#F4F5F7] dark:bg-[#090D16] dark:text-slate-100;
+    @apply antialiased text-slate-900 bg-[#F3F5F9] dark:bg-[#090D16] dark:text-slate-100;
     font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     -webkit-tap-highlight-color: transparent;
     overscroll-behavior-y: contain;
@@ -17,30 +17,30 @@
 }
 
 @layer components {
-  /* 纯半透明高对比表面：移除 backdrop-filter 模糊合成，确保 Android WebView 滚动 60fps 丝滑 */
+  /* 高对比纯色半透明表面：保留层次感同时确保 Android WebView 滚动 60fps 丝滑 */
   .glass-panel {
-    @apply bg-[#F4F5F7]/95 dark:bg-[#090D16]/95 border-b border-slate-200/70 dark:border-slate-800/80;
+    @apply bg-[#F3F5F9]/95 dark:bg-[#090D16]/95 border-b border-slate-200/80 dark:border-slate-800/80;
   }
 
   .sheet-surface {
-    @apply bg-white dark:bg-slate-900 border-t border-slate-200/70 dark:border-slate-800;
+    @apply bg-white dark:bg-slate-900 border-t border-slate-200/80 dark:border-slate-800;
   }
 
   .glass-card {
-    @apply bg-white dark:bg-slate-900/95;
+    @apply bg-white dark:bg-slate-900;
   }
 
   .active-scale {
-    transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 120ms ease-out;
+    transition: transform 140ms cubic-bezier(0.22, 1, 0.36, 1), opacity 140ms ease-out;
   }
   .active-scale:active {
-    transform: scale(0.965);
-    opacity: 0.88;
+    transform: scale(0.96);
+    opacity: 0.86;
   }
 }
 
 .pt-safe-top {
-  padding-top: max(env(safe-area-inset-top, 0px), 12px);
+  padding-top: max(env(safe-area-inset-top, 0px), 10px);
 }
 
 .pb-safe {
@@ -55,6 +55,23 @@
   scrollbar-width: none;
 }
 
+/* 60fps 手风琴展开/收起 */
+.accordion-grid {
+  display: grid;
+  grid-template-rows: 0fr;
+  opacity: 0;
+  transition:
+    grid-template-rows 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 180ms ease-out;
+}
+.accordion-grid.is-open {
+  grid-template-rows: 1fr;
+  opacity: 1;
+}
+.accordion-inner {
+  overflow: hidden;
+}
+
 @keyframes fadeInFast {
   from {
     opacity: 0;
@@ -64,10 +81,19 @@
   }
 }
 
+@keyframes fadeOutFast {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
 @keyframes sheetSlideUp {
   from {
-    opacity: 0;
-    transform: translate3d(0, 28px, 0);
+    opacity: 0.4;
+    transform: translate3d(0, 100%, 0);
   }
   to {
     opacity: 1;
@@ -75,10 +101,21 @@
   }
 }
 
+@keyframes sheetSlideDown {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(0, 100%, 0);
+  }
+}
+
 @keyframes dialogPop {
   from {
     opacity: 0;
-    transform: scale(0.94) translate3d(0, 4px, 0);
+    transform: scale(0.9) translate3d(0, 8px, 0);
   }
   to {
     opacity: 1;
@@ -86,16 +123,106 @@
   }
 }
 
+@keyframes dialogPopOut {
+  from {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.92) translate3d(0, 6px, 0);
+  }
+}
+
+@keyframes cardEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes cardExit {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate3d(44px, 0, 0) scale(0.97);
+  }
+}
+
+@keyframes copyPulse {
+  0% {
+    transform: scale(1);
+  }
+  40% {
+    transform: scale(0.975);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes toastPopUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 16px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
 .animate-fade-in {
-  animation: fadeInFast 150ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  animation: fadeInFast 180ms ease-out both;
+}
+
+.animate-fade-out {
+  animation: fadeOutFast 160ms ease-in both;
 }
 
 .animate-sheet-up {
-  animation: sheetSlideUp 180ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+  animation: sheetSlideUp 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-sheet-down {
+  animation: sheetSlideDown 180ms cubic-bezier(0.4, 0, 1, 1) both;
   will-change: transform, opacity;
 }
 
 .animate-dialog-pop {
-  animation: dialogPop 160ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+  animation: dialogPop 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-dialog-out {
+  animation: dialogPopOut 150ms ease-in both;
+  will-change: transform, opacity;
+}
+
+.animate-card-enter {
+  animation: cardEnter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-card-exit {
+  animation: cardExit 200ms cubic-bezier(0.4, 0, 1, 1) both;
+  will-change: transform, opacity;
+  pointer-events: none;
+}
+
+.animate-copy-pulse {
+  animation: copyPulse 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.animate-toast-up {
+  animation: toastPopUp 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
   will-change: transform, opacity;
 }

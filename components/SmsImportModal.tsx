@@ -11,6 +11,7 @@ import { detectCourierName } from '../services/courierIcons';
 import { normalizePickupCode } from '../services/pickupTextRules';
 import { IncomingPackageInput, MergePackagesResult } from '../services/packageLifecycle';
 import CourierBadge from './CourierBadge';
+import BottomSheet from './BottomSheet';
 
 interface SmsImportModalProps {
   isOpen: boolean;
@@ -99,8 +100,6 @@ const SmsImportModal: React.FC<SmsImportModalProps> = ({
       };
     });
   }, [messages, existingPickupCodes]);
-
-  if (!isOpen) return null;
 
   const requestPermission = async () => {
     try {
@@ -251,18 +250,8 @@ const SmsImportModal: React.FC<SmsImportModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center">
-      <div
-        className="absolute inset-0 bg-black/45 dark:bg-black/65 animate-fade-in"
-        onClick={onClose}
-      />
-
-      <div className="relative w-full max-w-lg sheet-surface rounded-t-[24px] shadow-2xl max-h-[88vh] flex flex-col pb-safe animate-sheet-up">
-        <div className="flex justify-center pt-3 pb-2" onClick={onClose}>
-          <div className="w-10 h-1 bg-slate-300 dark:bg-slate-700 rounded-full" />
-        </div>
-
-        <div className="px-5 pb-3 border-b border-slate-200/70 dark:border-slate-800">
+    <BottomSheet isOpen={isOpen} onClose={onClose} maxHeightClass="max-h-[88vh]">
+      <div className="px-5 pb-3 border-b border-slate-200/70 dark:border-slate-800">
           <div className="flex items-center justify-between">
             <div>
               <h2 className="text-xl font-bold text-slate-900 dark:text-white">从短信导入</h2>
@@ -475,8 +464,7 @@ const SmsImportModal: React.FC<SmsImportModalProps> = ({
             </div>
           )}
         </div>
-      </div>
-    </div>
+    </BottomSheet>
   );
 };
 
