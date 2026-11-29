@@ -22,6 +22,7 @@ const App: React.FC = () => {
   const { isDarkMode, toggleTheme } = useTheme();
   const {
     packages,
+    statPackages,
     undoState,
     dismissUndo,
     undoLastAction,
@@ -230,11 +231,6 @@ const App: React.FC = () => {
     }
     return codes;
   }, [packages]);
-
-  const heatmapPackages = useMemo(
-    () => packages.filter((pkg) => pkg.status !== 'deleted'),
-    [packages]
-  );
 
   const filteredPackages = useMemo(
     () => packages.filter((pkg) => isVisibleInList(pkg, filter)),
@@ -690,7 +686,8 @@ const App: React.FC = () => {
         <PickupHeatmapModal
           isOpen={isHeatmapOpen}
           onClose={() => setIsHeatmapOpen(false)}
-          packages={heatmapPackages}
+          packages={statPackages}
+          onCopySuccess={handleCopySuccess}
         />
 
         <ConfirmDialog

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { PackageData, ExtractedInfo } from '../types';
 import {
   loadPackages,
@@ -7,6 +7,7 @@ import {
 } from '../services/storageService';
 import {
   normalizePackageRecord,
+  isExpiredTerminalPackage,
   purgeExpiredPackages,
   markPackagePicked,
   markPackageActive,
@@ -15,6 +16,12 @@ import {
   IncomingPackageInput,
   MergePackagesResult,
 } from '../services/packageLifecycle';
+import {
+  archiveExpiredPickedPackages,
+  combinePackagesWithArchive,
+  loadStatsArchive,
+} from '../services/statsArchiveService';
+import { ArchivedStatRecord, StatPackageItem } from '../services/pickupStats';
 import { normalizePickupCode } from '../services/pickupTextRules';
 import { detectCourierName } from '../services/courierIcons';
 
@@ -34,13 +41,24 @@ const UNDO_TIMEOUT_MS = 3800;
 
 export function usePackages() {
   const [packages, setPackages] = useState<PackageData[]>([]);
+  const [statsArchive, setStatsArchive] = useState<ArchivedStatRecord[]>([]);
   const [undoState, setUndoState] = useState<UndoState | null>(null);
   const packagesRef = useRef<PackageData[]>([]);
   const hasHydratedRef = useRef(false);
   const undoTimerRef = useRef<number | null>(null);
 
+  const purgeAndArchive = useCallback((records: PackageData[], now = Date.now()): PackageData[] => {
+    const expired = records.filter((pkg) => isExpiredTerminalPackage(pkg, now));
+    if (expired.length > 0) {
+      const nextArchive = archiveExpiredPickedPackages(expired, now);
+      setStatsArchive(nextArchive);
+    }
+    return purgeExpiredPackages(records, now);
+  }, []);
+
   useEffect(() => {
-    const data = purgeExpiredPackages(
+    setStatsArchive(loadStatsArchive());
+    const data = purgeAndArchive(
       loadPackages().map((record) => normalizePackageRecord(record))
     );
     data.sort(
@@ -49,7 +67,7 @@ export function usePackages() {
     packagesRef.current = data;
     setPackages(data);
     hasHydratedRef.current = true;
-  }, []);
+  }, [purgeAndArchive]);
 
   useEffect(() => {
     if (!hasHydratedRef.current) {
@@ -80,11 +98,14 @@ export function usePackages() {
     };
   }, []);
 
-  const commitPackages = useCallback((next: PackageData[]) => {
-    const purged = purgeExpiredPackages(next);
-    packagesRef.current = purged;
-    setPackages(purged);
-  }, []);
+  const commitPackages = useCallback(
+    (next: PackageData[]) => {
+      const purged = purgeAndArchive(next);
+      packagesRef.current = purged;
+      setPackages(purged);
+    },
+    [purgeAndArchive]
+  );
 
   const pushUndo = useCallback((message: string, snapshot: PackageData[]) => {
     if (undoTimerRef.current) {
@@ -240,8 +261,14 @@ export function usePackages() {
     [commitPackages, pushUndo]
   );
 
+  const statPackages: StatPackageItem[] = useMemo(
+    () => combinePackagesWithArchive(packages, statsArchive),
+    [packages, statsArchive]
+  );
+
   return {
     packages,
+    statPackages,
     undoState,
     dismissUndo,
     undoLastAction,
