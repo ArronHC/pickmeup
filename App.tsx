@@ -7,6 +7,7 @@ import { isVisibleInList } from './services/packageLifecycle';
 import { useTheme } from './hooks/useTheme';
 import { usePackages } from './hooks/usePackages';
 import { useSmsAutoSync } from './hooks/useSmsAutoSync';
+import { useAppUpdate } from './hooks/useAppUpdate';
 import PackageCard from './components/PackageCard';
 import AddPackageModal from './components/AddPackageModal';
 import EditPackageModal from './components/EditPackageModal';
@@ -15,6 +16,7 @@ import ConfirmDialog from './components/ConfirmDialog';
 import Onboarding from './components/Onboarding';
 import PickupHeatmapModal from './components/PickupHeatmap';
 import PackageListToolbar from './components/PackageListToolbar';
+import UpdateModal from './components/UpdateModal';
 
 const SEARCH_DEBOUNCE_MS = 180;
 
@@ -34,11 +36,31 @@ const App: React.FC = () => {
     batchDelete,
   } = usePackages();
   const { isNative, isAutoImporting, autoImportNotice } = useSmsAutoSync(addPackagesBatch);
+  const {
+    currentVersion,
+    status: updateStatus,
+    releaseInfo,
+    errorMessage: updateErrorMessage,
+    downloadProgress,
+    hasCachedApk,
+    lastCheckedAt,
+    hasAvailableUpdate,
+    showUpdateBanner,
+    checkForUpdates,
+    startInAppUpdate,
+    installDownloadedApk,
+    cancelDownload,
+    openInstallPermissionSettings,
+    openReleasePage,
+    ignoreCurrentVersion,
+    dismissBanner,
+  } = useAppUpdate();
 
   const [filter, setFilter] = useState<'active' | 'history'>('active');
   const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isSmsModalOpen, setIsSmsModalOpen] = useState(false);
   const [isHeatmapOpen, setIsHeatmapOpen] = useState(false);
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [editingPackage, setEditingPackage] = useState<PackageData | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(() => {
     return !localStorage.getItem('has_seen_onboarding');
@@ -114,6 +136,10 @@ const App: React.FC = () => {
         setIsHeatmapOpen(false);
         return;
       }
+      if (isUpdateModalOpen) {
+        setIsUpdateModalOpen(false);
+        return;
+      }
       if (selectionMode) {
         setSelectionMode(false);
         setSelectedIds(new Set());
@@ -148,6 +174,7 @@ const App: React.FC = () => {
     isAddModalOpen,
     isSmsModalOpen,
     isHeatmapOpen,
+    isUpdateModalOpen,
     selectionMode,
     showFilterPanel,
     searchInput,
@@ -293,6 +320,13 @@ const App: React.FC = () => {
     setSelectedIds(new Set());
   }, []);
 
+  const handleOpenUpdateModal = useCallback(() => {
+    setIsUpdateModalOpen(true);
+    if (updateStatus === 'idle' || updateStatus === 'error') {
+      void checkForUpdates({ manual: true });
+    }
+  }, [checkForUpdates, updateStatus]);
+
   const handleToggleSelectionMode = useCallback(() => {
     setSelectionMode((previous) => {
       if (previous) {
@@ -369,7 +403,7 @@ const App: React.FC = () => {
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 flex-shrink-0">
+            <div className="flex items-center gap-1 sm:gap-1.5 flex-shrink-0">
               <button
                 type="button"
                 onClick={() => setShowFilterPanel((prev) => !prev)}
@@ -413,6 +447,34 @@ const App: React.FC = () => {
                 >
                   <path d="M15.5 2A1.5 1.5 0 0014 3.5v13a1.5 1.5 0 001.5 1.5h1a1.5 1.5 0 001.5-1.5v-13A1.5 1.5 0 0016.5 2h-1zM9.5 6A1.5 1.5 0 008 7.5v9A1.5 1.5 0 009.5 18h1a1.5 1.5 0 001.5-1.5v-9A1.5 1.5 0 0010.5 6h-1zM3.5 10A1.5 1.5 0 002 11.5v5A1.5 1.5 0 003.5 18h1A1.5 1.5 0 006 16.5v-5A1.5 1.5 0 004.5 10h-1z" />
                 </svg>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleOpenUpdateModal}
+                aria-label="检查更新"
+                title={hasAvailableUpdate && releaseInfo ? `发现新版本 v${releaseInfo.version}` : '检查更新'}
+                className={`relative w-8 h-8 rounded-full flex items-center justify-center active-scale transition-colors ${
+                  hasAvailableUpdate
+                    ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800'
+                    : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700'
+                }`}
+              >
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="w-4 h-4"
+                >
+                  <path
+                    fillRule="evenodd"
+                    d="M10 17a.75.75 0 01-.75-.75V5.612L5.29 9.77a.75.75 0 01-1.08-1.04l5.25-5.5a.75.75 0 011.08 0l5.25 5.5a.75.75 0 11-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0110 17z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+                {hasAvailableUpdate && (
+                  <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-slate-900" />
+                )}
               </button>
 
               <button
@@ -553,6 +615,31 @@ const App: React.FC = () => {
         </header>
 
         <main className="px-4 pt-3.5 pb-28 flex-1">
+          {showUpdateBanner && releaseInfo && (
+            <div className="mb-3 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-3.5 py-2.5 shadow-sm shadow-blue-500/20 flex items-center justify-between gap-2 animate-fade-in">
+              <button
+                type="button"
+                onClick={handleOpenUpdateModal}
+                className="flex items-center gap-2 min-w-0 flex-1 text-left"
+              >
+                <span className="px-1.5 py-0.5 rounded-md bg-white/20 text-[10px] font-bold flex-shrink-0">
+                  新版本
+                </span>
+                <span className="text-xs font-semibold truncate">
+                  v{releaseInfo.version} 已发布，点击立即更新
+                </span>
+              </button>
+              <button
+                type="button"
+                onClick={dismissBanner}
+                aria-label="关闭更新提示"
+                className="w-6 h-6 rounded-full hover:bg-white/15 flex items-center justify-center text-white/85 flex-shrink-0"
+              >
+                ×
+              </button>
+            </div>
+          )}
+
           {sortedPackages.length === 0 ? (
             <div className="flex flex-col items-center justify-center py-16 text-center animate-fade-in">
               <div className="w-20 h-20 bg-white dark:bg-slate-800/80 rounded-3xl flex items-center justify-center mb-4 text-blue-500/80 dark:text-blue-400 shadow-sm border border-slate-200/60 dark:border-slate-800">
@@ -688,6 +775,26 @@ const App: React.FC = () => {
           onClose={() => setIsHeatmapOpen(false)}
           packages={statPackages}
           onCopySuccess={handleCopySuccess}
+        />
+
+        <UpdateModal
+          isOpen={isUpdateModalOpen}
+          onClose={() => setIsUpdateModalOpen(false)}
+          isNative={isNative}
+          currentVersion={currentVersion}
+          status={updateStatus}
+          releaseInfo={releaseInfo}
+          errorMessage={updateErrorMessage}
+          downloadProgress={downloadProgress}
+          hasCachedApk={hasCachedApk}
+          lastCheckedAt={lastCheckedAt}
+          onCheckNow={() => void checkForUpdates({ manual: true })}
+          onStartUpdate={() => void startInAppUpdate()}
+          onInstallDownloaded={() => void installDownloadedApk()}
+          onCancelDownload={() => void cancelDownload()}
+          onOpenPermissionSettings={() => void openInstallPermissionSettings()}
+          onOpenReleasePage={openReleasePage}
+          onIgnoreVersion={ignoreCurrentVersion}
         />
 
         <ConfirmDialog
