@@ -4,9 +4,13 @@ import android.Manifest;
 import android.content.ContentResolver;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
+import android.graphics.Color;
 import android.net.Uri;
+import android.view.Window;
 
 import androidx.core.content.ContextCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -30,6 +34,8 @@ import java.util.List;
     }
 )
 public class SmsReaderPlugin extends Plugin {
+    private static final long MILLIS_PER_DAY = 24L * 60L * 60L * 1000L;
+    private static final String[] SMS_PROJECTION = { "_id", "address", "body", "date", "read" };
 
     @PluginMethod
     public void checkPermission(PluginCall call) {
@@ -41,10 +47,9 @@ public class SmsReaderPlugin extends Plugin {
             getContext(),
             Manifest.permission.RECEIVE_SMS
         ) == PackageManager.PERMISSION_GRANTED;
-        boolean granted = readGranted && receiveGranted;
-        
+
         JSObject result = new JSObject();
-        result.put("granted", granted);
+        result.put("granted", readGranted && receiveGranted);
         call.resolve(result);
     }
 
@@ -77,29 +82,28 @@ public class SmsReaderPlugin extends Plugin {
             getContext(),
             Manifest.permission.RECEIVE_SMS
         ) == PackageManager.PERMISSION_GRANTED;
-        boolean granted = readGranted && receiveGranted;
-        
+
         JSObject result = new JSObject();
-        result.put("granted", granted);
+        result.put("granted", readGranted && receiveGranted);
         call.resolve(result);
     }
 
     @PluginMethod
     public void getDeliverySms(PluginCall call) {
-        if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_SMS) 
+        if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_SMS)
                 != PackageManager.PERMISSION_GRANTED) {
             call.reject("SMS permission not granted");
             return;
         }
 
-        int limit = call.getInt("limit", 50);
+        int limit = Math.max(1, call.getInt("limit", 50));
         long sinceTimestamp = call.getLong("sinceTimestamp", 0L);
         long sinceTime;
         if (sinceTimestamp > 0) {
             sinceTime = sinceTimestamp;
         } else {
-            long sinceDays = call.getInt("sinceDays", 7);
-            sinceTime = System.currentTimeMillis() - (sinceDays * 24 * 60 * 60 * 1000);
+            long sinceDays = Math.max(1, call.getInt("sinceDays", 7));
+            sinceTime = System.currentTimeMillis() - (sinceDays * MILLIS_PER_DAY);
         }
 
         try {
@@ -114,13 +118,13 @@ public class SmsReaderPlugin extends Plugin {
 
     @PluginMethod
     public void getAllSms(PluginCall call) {
-        if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_SMS) 
+        if (ContextCompat.checkSelfPermission(getContext(), Manifest.permission.READ_SMS)
                 != PackageManager.PERMISSION_GRANTED) {
             call.reject("SMS permission not granted");
             return;
         }
 
-        int limit = call.getInt("limit", 100);
+        int limit = Math.max(1, call.getInt("limit", 100));
 
         try {
             List<JSObject> messages = readAllSmsMessages(limit);
@@ -158,45 +162,74 @@ public class SmsReaderPlugin extends Plugin {
         call.resolve(result);
     }
 
+    @PluginMethod
+    public void setSystemBarStyle(PluginCall call) {
+        boolean dark = Boolean.TRUE.equals(call.getBoolean("dark", false));
+        if (getActivity() == null) {
+            call.resolve();
+            return;
+        }
+
+        getActivity().runOnUiThread(() -> {
+            Window window = getActivity().getWindow();
+            if (window != null) {
+                int bgColor = Color.parseColor(dark ? "#090D16" : "#F4F5F7");
+                window.getDecorView().setBackgroundColor(bgColor);
+                WindowInsetsControllerCompat controller =
+                    WindowCompat.getInsetsController(window, window.getDecorView());
+                if (controller != null) {
+                    controller.setAppearanceLightStatusBars(!dark);
+                    controller.setAppearanceLightNavigationBars(!dark);
+                }
+            }
+            call.resolve();
+        });
+    }
+
     private List<JSObject> readSmsMessages(int limit, long sinceTime) {
         List<JSObject> deliveryMessages = new ArrayList<>();
         ContentResolver contentResolver = getContext().getContentResolver();
         Uri uri = Uri.parse("content://sms/inbox");
-        
+
         String selection = "date > ?";
         String[] selectionArgs = { String.valueOf(sinceTime) };
         String sortOrder = "date DESC";
+        int maxScanCount = Math.max(limit * 10, 1000);
 
-        Cursor cursor = contentResolver.query(uri, null, selection, selectionArgs, sortOrder);
+        try (Cursor cursor = contentResolver.query(uri, SMS_PROJECTION, selection, selectionArgs, sortOrder)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                return deliveryMessages;
+            }
 
-        if (cursor != null && cursor.moveToFirst()) {
             int idIndex = cursor.getColumnIndex("_id");
             int addressIndex = cursor.getColumnIndex("address");
             int bodyIndex = cursor.getColumnIndex("body");
             int dateIndex = cursor.getColumnIndex("date");
             int readIndex = cursor.getColumnIndex("read");
 
-            int count = 0;
+            if (idIndex < 0 || bodyIndex < 0 || dateIndex < 0) {
+                return deliveryMessages;
+            }
+
+            int scanned = 0;
             do {
+                scanned += 1;
                 String body = cursor.getString(bodyIndex);
-                
-                // 检查是否是快递相关短信
-                if (SmsRecognitionUtils.isDeliveryRelated(body)) {
+
+                if (body != null && SmsRecognitionUtils.isDeliveryRelated(body)) {
                     JSObject message = new JSObject();
                     message.put("id", cursor.getString(idIndex));
-                    message.put("address", cursor.getString(addressIndex));
+                    message.put("address", addressIndex >= 0 ? cursor.getString(addressIndex) : "");
                     message.put("body", body);
                     message.put("date", cursor.getLong(dateIndex));
-                    message.put("isRead", cursor.getInt(readIndex) == 1);
-                    
+                    message.put("isRead", readIndex >= 0 && cursor.getInt(readIndex) == 1);
+
                     deliveryMessages.add(message);
-                    count++;
+                    if (deliveryMessages.size() >= limit) {
+                        break;
+                    }
                 }
-
-                if (count >= limit) break;
-            } while (cursor.moveToNext());
-
-            cursor.close();
+            } while (scanned < maxScanCount && cursor.moveToNext());
         }
 
         return deliveryMessages;
@@ -206,30 +239,34 @@ public class SmsReaderPlugin extends Plugin {
         List<JSObject> messages = new ArrayList<>();
         ContentResolver contentResolver = getContext().getContentResolver();
         Uri uri = Uri.parse("content://sms/inbox");
-        
-        String sortOrder = "date DESC LIMIT " + limit;
 
-        Cursor cursor = contentResolver.query(uri, null, null, null, sortOrder);
+        String sortOrder = "date DESC";
 
-        if (cursor != null && cursor.moveToFirst()) {
+        try (Cursor cursor = contentResolver.query(uri, SMS_PROJECTION, null, null, sortOrder)) {
+            if (cursor == null || !cursor.moveToFirst()) {
+                return messages;
+            }
+
             int idIndex = cursor.getColumnIndex("_id");
             int addressIndex = cursor.getColumnIndex("address");
             int bodyIndex = cursor.getColumnIndex("body");
             int dateIndex = cursor.getColumnIndex("date");
             int readIndex = cursor.getColumnIndex("read");
 
+            if (idIndex < 0 || bodyIndex < 0 || dateIndex < 0) {
+                return messages;
+            }
+
             do {
                 JSObject message = new JSObject();
                 message.put("id", cursor.getString(idIndex));
-                message.put("address", cursor.getString(addressIndex));
+                message.put("address", addressIndex >= 0 ? cursor.getString(addressIndex) : "");
                 message.put("body", cursor.getString(bodyIndex));
                 message.put("date", cursor.getLong(dateIndex));
-                message.put("isRead", cursor.getInt(readIndex) == 1);
-                
-                messages.add(message);
-            } while (cursor.moveToNext());
+                message.put("isRead", readIndex >= 0 && cursor.getInt(readIndex) == 1);
 
-            cursor.close();
+                messages.add(message);
+            } while (messages.size() < limit && cursor.moveToNext());
         }
 
         return messages;

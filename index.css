@@ -4,38 +4,47 @@
 
 @layer base {
   :root {
-    --ios-bg-light: #F2F2F7;
-    --ios-bg-dark: #000000;
+    --ios-bg-light: #F4F5F7;
+    --ios-bg-dark: #090D16;
   }
 
   body {
-    @apply antialiased text-gray-900 bg-[#F2F2F7] dark:bg-[#000000];
-    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+    @apply antialiased text-slate-900 bg-[#F4F5F7] dark:bg-[#090D16] dark:text-slate-100;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
     -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
   }
 }
 
 @layer components {
-  /* 仅 sticky header 使用 blur；列表卡片用半透明即可，避免大量 backdrop-filter 掉帧 */
+  /* 纯半透明高对比表面：移除 backdrop-filter 模糊合成，确保 Android WebView 滚动 60fps 丝滑 */
   .glass-panel {
-    @apply bg-white/85 dark:bg-slate-900/85 border-b border-white/20 dark:border-white/5;
-    backdrop-filter: blur(12px);
-    -webkit-backdrop-filter: blur(12px);
+    @apply bg-[#F4F5F7]/95 dark:bg-[#090D16]/95 border-b border-slate-200/70 dark:border-slate-800/80;
+  }
+
+  .sheet-surface {
+    @apply bg-white dark:bg-slate-900 border-t border-slate-200/70 dark:border-slate-800;
   }
 
   .glass-card {
-    @apply bg-white/95 dark:bg-slate-800/90;
-  }
-
-  .package-card {
-    contain: layout paint style;
-    content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
+    @apply bg-white dark:bg-slate-900/95;
   }
 
   .active-scale {
-    @apply transition-transform active:scale-95 duration-150;
+    transition: transform 120ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 120ms ease-out;
   }
+  .active-scale:active {
+    transform: scale(0.965);
+    opacity: 0.88;
+  }
+}
+
+.pt-safe-top {
+  padding-top: max(env(safe-area-inset-top, 0px), 12px);
+}
+
+.pb-safe {
+  padding-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -44,4 +53,49 @@
 .no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
+}
+
+@keyframes fadeInFast {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes sheetSlideUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 28px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes dialogPop {
+  from {
+    opacity: 0;
+    transform: scale(0.94) translate3d(0, 4px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translate3d(0, 0, 0);
+  }
+}
+
+.animate-fade-in {
+  animation: fadeInFast 150ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.animate-sheet-up {
+  animation: sheetSlideUp 180ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+.animate-dialog-pop {
+  animation: dialogPop 160ms cubic-bezier(0.2, 0.9, 0.3, 1) both;
+  will-change: transform, opacity;
 }

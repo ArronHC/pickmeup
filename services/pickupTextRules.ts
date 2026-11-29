@@ -45,37 +45,49 @@ const NON_DELIVERY_KEYWORDS = [
   '中国联通',
   '中国电信',
   '短信发送',
-  '发送2026',
   '发送10086',
   '发送10010',
   '发送10001',
   '本机账单',
 ];
 
-/** 柜格/门店段式取件码，如 1-5-0366、5-1-1-6154 */
-const SEGMENTED_CODE = String.raw`[A-Za-z0-9]{1,4}(?:\s*[-－]\s*[A-Za-z0-9]{1,4}){1,4}`;
-const SIMPLE_CODE = String.raw`[A-Za-z0-9-]{4,16}`;
+const BLOCKED_SERVICE_CODES = new Set([
+  '10086',
+  '10010',
+  '10000',
+  '10001',
+  '12306',
+  '95533',
+  '95588',
+  '95555',
+]);
+
+/** 柜格/门店段式取件码，如 1-5-0366、5-1-1-6154、1 - 5 - 0366 */
+export const SEGMENTED_CODE_SOURCE = String.raw`[A-Za-z0-9]{1,4}(?:\s*[-－]\s*[A-Za-z0-9]{1,4}){1,4}`;
+export const SIMPLE_CODE_SOURCE = String.raw`[A-Za-z0-9\-－]{4,16}`;
+
+const CODE_TOKEN_SOURCE = String.raw`(?:${SEGMENTED_CODE_SOURCE}|${SIMPLE_CODE_SOURCE})`;
+const MULTI_CODE_LIST_SOURCE = String.raw`${CODE_TOKEN_SOURCE}(?:\s*[,，、/或和]\s*${CODE_TOKEN_SOURCE})*`;
 
 const EXPLICIT_PICKUP_HINT =
-  /(?:取件码|取货码|提货码|可凭|凭)[：:\s]*[A-Za-z0-9-\s]{3,20}/i;
+  /(?:取件码|取货码|提货码|可凭|凭)[：:\s]*[A-Za-z0-9\-－\s]{3,24}/i;
 
 const STORE_PICKUP_HINT = /可凭[\s\S]{0,24}(?:到店|到柜|提取|取件|取货)/i;
 
-/** 优先：可凭 / 取件码 / 凭 + 段式码 */
-const PRIORITY_PICKUP_CODE_PATTERNS: RegExp[] = [
-  new RegExp(String.raw`可凭\s*(${SEGMENTED_CODE})`, 'i'),
-  new RegExp(String.raw`可凭\s*(${SIMPLE_CODE})`, 'i'),
-  new RegExp(String.raw`(?:取件码|取货码|提货码)[：:\s]*(${SEGMENTED_CODE}|${SIMPLE_CODE})`, 'i'),
+/** 优先（强标签）：可凭 / 取件码 / 取货码 / 提货码 / 凭 */
+const PRIORITY_LIST_PATTERNS: RegExp[] = [
+  new RegExp(String.raw`可凭\s*(${MULTI_CODE_LIST_SOURCE})`, 'gi'),
+  new RegExp(String.raw`(?:取件码|取货码|提货码)[：:\s]*(${MULTI_CODE_LIST_SOURCE})`, 'gi'),
   new RegExp(
-    String.raw`凭[：:\s]*(${SEGMENTED_CODE}|${SIMPLE_CODE})(?:[：:\s]*(?:取件|取货|提货|到店|到柜|提取))?`,
-    'i'
+    String.raw`凭[：:\s]*(${MULTI_CODE_LIST_SOURCE})(?:[：:\s]*(?:取件|取货|提货|到店|到柜|提取))?`,
+    'gi'
   ),
 ];
 
-/** 次级：有明确标签，不含裸短数字 */
-const SECONDARY_PICKUP_CODE_PATTERNS: RegExp[] = [
-  new RegExp(String.raw`(?:取件|取货|提货)[：:\s]*(${SEGMENTED_CODE}|${SIMPLE_CODE})`, 'i'),
-  new RegExp(String.raw`码[：:\s]*(${SEGMENTED_CODE}|${SIMPLE_CODE})`, 'i'),
+/** 次级（弱标签）：不允许无连字符纯 4-6 位数字，防止把「快递0366」尾号误认为取件码 */
+const SECONDARY_LIST_PATTERNS: RegExp[] = [
+  new RegExp(String.raw`(?:取件|取货|提货)[：:\s]*(${MULTI_CODE_LIST_SOURCE})`, 'gi'),
+  new RegExp(String.raw`码[：:\s]*(${MULTI_CODE_LIST_SOURCE})`, 'gi'),
 ];
 
 const normalizeText = (text: string): string =>
@@ -87,26 +99,32 @@ const containsAny = (text: string, keywords: string[]): boolean =>
 export const normalizePickupCode = (code: string): string =>
   code.replace(/\s*[-－]\s*/g, '-').replace(/\s+/g, '').trim().toUpperCase();
 
-export const isValidPickupCode = (code: string): boolean => {
+export const isValidPickupCode = (
+  code: string,
+  options?: { allowShortDigits?: boolean }
+): boolean => {
   const normalized = normalizePickupCode(code);
   if (!/^[A-Z0-9-]{4,16}$/.test(normalized)) {
     return false;
   }
 
-  // 运营商客服号
-  if (normalized === '10086' || normalized === '10010' || normalized === '10000') {
+  // 不能以连字符开头或结尾，也不能出现连续连字符
+  if (/^-|-$|--/.test(normalized)) {
     return false;
   }
 
-  // 无连字符的长数字串更像运单号
+  if (BLOCKED_SERVICE_CODES.has(normalized)) {
+    return false;
+  }
+
+  // 无连字符的超长纯数字串更像运单号或手机号
   if (/^\d{10,}$/.test(normalized)) {
     return false;
   }
 
-  // 纯 4 位短数字且无连字符：易与「快递0366」尾号混淆，仅当整体像柜格时放行
-  // 段式码 1-5-0366 含连字符，可通过
+  // 无连字符的 4-6 位纯数字：仅在明确强标签（如「取件码：839201」）时放行
   if (/^\d{4,6}$/.test(normalized) && !normalized.includes('-')) {
-    return false;
+    return Boolean(options?.allowShortDigits);
   }
 
   return true;
@@ -136,7 +154,6 @@ export const isLikelyPickupMessage = (text: string): boolean => {
     return false;
   }
 
-  // 在途/运单提醒：无「取件码/可凭」类明确标签时拒绝
   const hasStrongPickupLabel =
     /取件码|取货码|提货码|可凭/.test(text) || STORE_PICKUP_HINT.test(text);
   if (containsAny(normalized, IN_TRANSIT_KEYWORDS) && !hasStrongPickupLabel) {
@@ -146,15 +163,77 @@ export const isLikelyPickupMessage = (text: string): boolean => {
   return true;
 };
 
-const tryExtractWithPatterns = (text: string, patterns: RegExp[]): string | null => {
+interface CodeCandidate {
+  code: string;
+  explicit: boolean;
+}
+
+const splitCodeList = (rawList: string): string[] => {
+  const tokenRegex = new RegExp(CODE_TOKEN_SOURCE, 'g');
+  const tokens: string[] = [];
+  let match: RegExpExecArray | null = tokenRegex.exec(rawList);
+  while (match) {
+    if (match[0]) {
+      tokens.push(match[0]);
+    }
+    match = tokenRegex.exec(rawList);
+  }
+  return tokens;
+};
+
+const collectCandidatesFromPatterns = (
+  text: string,
+  patterns: RegExp[],
+  explicit: boolean
+): CodeCandidate[] => {
+  const results: CodeCandidate[] = [];
   for (const pattern of patterns) {
-    const match = text.match(pattern);
-    const candidate = match?.[1];
-    if (candidate && isValidPickupCode(candidate)) {
-      return normalizePickupCode(candidate);
+    pattern.lastIndex = 0;
+    let match: RegExpExecArray | null = pattern.exec(text);
+    while (match) {
+      const rawList = match[1];
+      if (rawList) {
+        for (const token of splitCodeList(rawList)) {
+          const normalized = normalizePickupCode(token);
+          if (isValidPickupCode(normalized, { allowShortDigits: explicit })) {
+            results.push({ code: normalized, explicit });
+          }
+        }
+      }
+      match = pattern.exec(text);
     }
   }
-  return null;
+  return results;
+};
+
+const dedupeCodeStrings = (codes: string[]): string[] => {
+  const unique: string[] = [];
+  const seen = new Set<string>();
+  for (const code of codes) {
+    if (!seen.has(code)) {
+      seen.add(code);
+      unique.push(code);
+    }
+  }
+  // 若已存在段式码（如 1-5-0366），过滤掉同时被误抓出来的其纯后缀段（如 0366）
+  const segmentedCodes = unique.filter((code) => code.includes('-'));
+  if (segmentedCodes.length === 0) {
+    return unique;
+  }
+  return unique.filter((code) => {
+    if (code.includes('-')) return true;
+    return !segmentedCodes.some((segmented) => segmented.endsWith(`-${code}`));
+  });
+};
+
+export const extractPickupCodesFromAnyText = (text: string): string[] => {
+  const priorityCandidates = collectCandidatesFromPatterns(text, PRIORITY_LIST_PATTERNS, true);
+  if (priorityCandidates.length > 0) {
+    return dedupeCodeStrings(priorityCandidates.map((item) => item.code));
+  }
+
+  const secondaryCandidates = collectCandidatesFromPatterns(text, SECONDARY_LIST_PATTERNS, false);
+  return dedupeCodeStrings(secondaryCandidates.map((item) => item.code));
 };
 
 export const extractPickupCode = (text: string): string | null => {
@@ -162,16 +241,16 @@ export const extractPickupCode = (text: string): string | null => {
     return null;
   }
 
-  const priority = tryExtractWithPatterns(text, PRIORITY_PICKUP_CODE_PATTERNS);
-  if (priority) {
-    return priority;
+  const codes = extractPickupCodesFromAnyText(text);
+  if (codes.length === 0) {
+    return null;
   }
 
-  return tryExtractWithPatterns(text, SECONDARY_PICKUP_CODE_PATTERNS);
+  const segmented = codes.find((code) => code.includes('-'));
+  return segmented ?? codes[0];
 };
 
 export const extractLocationFromText = (text: string): string | undefined => {
-  // 到店 XXX 提取 / 到柜
   const storePattern =
     /到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货|自提)/;
   const storeMatch = storePattern.exec(text);
@@ -179,7 +258,6 @@ export const extractLocationFromText = (text: string): string | undefined => {
     return storeMatch[1].trim();
   }
 
-  // 已到 / 已存入 … 地点
   const arrivedPattern =
     /(?:已到|已存入|已放入|已投入|已投递至|已送达|已到达|已存放在|已放置于)\s*([^，。；,;\n]{2,48}?)(?:[，,。；;]|$|，可凭|可凭)/;
   const arrivedMatch = arrivedPattern.exec(text);
@@ -191,21 +269,21 @@ export const extractLocationFromText = (text: string): string | undefined => {
   }
 
   const storedPattern =
-    /(?:已存入|已放入|已投入|已投递至|已送达|已到达|已到|已存放在|已放置于)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点|店))/g;
+    /(?:已存入|已放入|已投入|已投递至|已送达|已到达|已到|已存放在|已放置于)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点|店))/;
   const storedMatch = storedPattern.exec(text);
   if (storedMatch?.[1]) {
     return storedMatch[1].trim();
   }
 
   const directionalPattern =
-    /(?:到|至|在|前往)\s*([^，。；,;\n到至在]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点|店))/g;
+    /(?:到|至|在|前往)\s*([^，。；,;\n到至在]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点|店))/;
   const directionalMatch = directionalPattern.exec(text);
   if (directionalMatch?.[1]) {
     return directionalMatch[1].trim();
   }
 
   const locationPattern =
-    /([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点))/g;
+    /([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点))/;
   const locationMatch = locationPattern.exec(text);
   if (locationMatch?.[1]) {
     return locationMatch[1].trim();
@@ -240,34 +318,6 @@ export const dedupeInfos = (infos: ExtractedInfo[]): ExtractedInfo[] => {
   return result;
 };
 
-export const extractPickupCodesFromAnyText = (text: string): string[] => {
-  const codes: string[] = [];
-
-  const direct = extractPickupCode(text);
-  if (direct) {
-    codes.push(direct);
-  }
-
-  for (const pattern of [...PRIORITY_PICKUP_CODE_PATTERNS, ...SECONDARY_PICKUP_CODE_PATTERNS]) {
-    const globalPattern = new RegExp(pattern.source, pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`);
-    let match: RegExpExecArray | null = globalPattern.exec(text);
-    while (match) {
-      const candidate = match[1];
-      if (candidate) {
-        const normalized = normalizePickupCode(candidate);
-        if (isValidPickupCode(normalized)) {
-          codes.push(normalized);
-        }
-      }
-      match = globalPattern.exec(text);
-    }
-  }
-
-  return dedupeInfos(
-    codes.map((code) => ({ pickupCode: code, location: '未知' }))
-  ).map((info) => info.pickupCode);
-};
-
 export const extractInfosHeuristically = (
   text: string,
   opts?: {
@@ -287,36 +337,25 @@ export const extractInfosHeuristically = (
     ? normalizePickupCode(opts.fallbackPickupCode)
     : null;
 
-  const extractedCodes = [
-    ...(fallbackCode && isValidPickupCode(fallbackCode) ? [fallbackCode] : []),
+  const rawCodes = [
+    ...(fallbackCode && isValidPickupCode(fallbackCode, { allowShortDigits: true })
+      ? [fallbackCode]
+      : []),
     ...extractPickupCodesFromAnyText(text),
     ...extractPickupCodesFromAnyText(sourceText),
   ];
 
-  const uniqueCodes = dedupeInfos(
-    extractedCodes.map((pickupCode) => ({ pickupCode, location: '未知', courier: '未知' }))
-  ).map((info) => info.pickupCode);
+  const uniqueCodes = dedupeCodeStrings(rawCodes);
 
   if (uniqueCodes.length === 0) {
     throw new Error('识别失败：未提取到取件码');
   }
 
-  // 仅返回优先码：若有多码，优先段式（含 -）的最长合理码
-  const preferredCodes = uniqueCodes.length === 1
-    ? uniqueCodes
-    : (() => {
-        const segmented = uniqueCodes.filter((code) => code.includes('-'));
-        if (segmented.length > 0) {
-          return [segmented.sort((left, right) => right.length - left.length)[0]];
-        }
-        return [uniqueCodes[0]];
-      })();
-
   const location =
     extractLocationFromText(text) || extractLocationFromText(sourceText) || '未知';
   const address = extractAddressFromText(text) || extractAddressFromText(sourceText);
 
-  return preferredCodes.map((pickupCode) => ({
+  return uniqueCodes.map((pickupCode) => ({
     pickupCode,
     location,
     ...(address ? { address } : {}),

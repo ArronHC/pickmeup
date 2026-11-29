@@ -10,6 +10,7 @@ import org.json.JSONObject;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 public final class SmsAutoImportStore {
@@ -19,13 +20,13 @@ public final class SmsAutoImportStore {
 
     private SmsAutoImportStore() {}
 
-    public static synchronized boolean addPackage(Context context, JSONObject packageData) {
-        if (context == null || packageData == null) {
+    public static synchronized boolean addPackage(Context context, JSONObject smsRecord) {
+        if (context == null || smsRecord == null) {
             return false;
         }
 
-        String incomingCode = normalizePickupCode(packageData.optString("pickupCode", ""));
-        if (incomingCode.isEmpty()) {
+        String incomingFingerprint = buildFingerprint(smsRecord);
+        if (incomingFingerprint.isEmpty()) {
             return false;
         }
 
@@ -35,13 +36,12 @@ public final class SmsAutoImportStore {
             if (item == null) {
                 continue;
             }
-            String currentCode = normalizePickupCode(item.optString("pickupCode", ""));
-            if (incomingCode.equals(currentCode)) {
+            if (incomingFingerprint.equals(buildFingerprint(item))) {
                 return false;
             }
         }
 
-        existing.put(packageData);
+        existing.put(smsRecord);
         JSONArray trimmed = trimToMaxSize(existing);
         writePackagesRaw(context, trimmed);
         return true;
@@ -92,6 +92,19 @@ public final class SmsAutoImportStore {
         return clearedCount;
     }
 
+    private static String buildFingerprint(JSONObject record) {
+        String body = record.optString("body", "");
+        if (body.isEmpty()) {
+            body = record.optString("originalText", "");
+        }
+        String normalizedBody = normalizeText(body);
+        if (!normalizedBody.isEmpty()) {
+            String address = normalizeText(record.optString("address", ""));
+            return address + "|" + normalizedBody;
+        }
+        return normalizeText(record.optString("pickupCode", ""));
+    }
+
     private static JSONArray trimToMaxSize(JSONArray array) {
         if (array.length() <= MAX_STORED_PACKAGES) {
             return array;
@@ -123,7 +136,7 @@ public final class SmsAutoImportStore {
         prefs.edit().putString(KEY_PACKAGES, array.toString()).apply();
     }
 
-    private static String normalizePickupCode(String code) {
-        return code == null ? "" : code.replaceAll("\\s+", "").toUpperCase().trim();
+    private static String normalizeText(String value) {
+        return value == null ? "" : value.replaceAll("[\\s\\u3000]+", "").toLowerCase(Locale.ROOT).trim();
     }
 }

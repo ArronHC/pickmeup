@@ -6,7 +6,9 @@ export interface PackageData {
   location: string;
   address?: string;
   courier?: string;
+  sender?: string;
   timestamp: string; // ISO String
+  sourceTimestamp?: number;
   originalText: string;
   status: PackageStatus;
   /** 与 status === 'picked' 同步，兼容旧数据与既有 UI */

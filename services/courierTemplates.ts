@@ -1,14 +1,53 @@
-// 快递公司短信模板定义
-// 每个模板包含发送者号码匹配和短信正文匹配规则
+import { SEGMENTED_CODE_SOURCE, SIMPLE_CODE_SOURCE } from './pickupTextRules';
+
+export interface BodyPatternRule {
+  pattern: RegExp;
+  groups: { pickupCode: number; location?: number; address?: number };
+  /** 模板是否要求强标签（如「取件码/可凭」），允许纯 4-6 位数字取件码 */
+  explicitCode?: boolean;
+}
 
 export interface CourierTemplate {
   courier: string;
   senderPatterns: RegExp[];
-  bodyPatterns: {
-    pattern: RegExp;
-    groups: { pickupCode: number; location?: number; address?: number };
-  }[];
+  bodyPatterns: BodyPatternRule[];
 }
+
+const CODE_GROUP = `(${SEGMENTED_CODE_SOURCE}|${SIMPLE_CODE_SOURCE})`;
+const LOCATION_SUFFIX = String.raw`(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点)`;
+
+const createStandardCourierBodyPatterns = (): BodyPatternRule[] => [
+  {
+    pattern: new RegExp(
+      String.raw`(?:已存入|已放入|已到达|已到)\s*([^，。；,;\n]{2,40}${LOCATION_SUFFIX})[^]*?(?:取件码|取货码|提货码|可凭|凭)[：:\s]*${CODE_GROUP}`,
+      'i'
+    ),
+    groups: { pickupCode: 2, location: 1 },
+    explicitCode: true,
+  },
+  {
+    pattern: new RegExp(
+      String.raw`(?:取件码|取货码|提货码|可凭|凭)[：:\s]*${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}${LOCATION_SUFFIX})`,
+      'i'
+    ),
+    groups: { pickupCode: 1, location: 2 },
+    explicitCode: true,
+  },
+  {
+    pattern: new RegExp(String.raw`(?:取件码|取货码|提货码|可凭|凭)[：:\s]*${CODE_GROUP}`, 'i'),
+    groups: { pickupCode: 1 },
+    explicitCode: true,
+  },
+];
+
+const createStandardCourierTemplate = (
+  courier: string,
+  senderPatterns: RegExp[]
+): CourierTemplate => ({
+  courier,
+  senderPatterns,
+  bodyPatterns: createStandardCourierBodyPatterns(),
+});
 
 export const COURIER_TEMPLATES: CourierTemplate[] = [
   // 驿小哥 / 到店提取（通用，优先匹配「可凭…到店…提取」）
@@ -17,192 +56,97 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
     senderPatterns: [/驿小哥/i, /驿站/i],
     bodyPatterns: [
       {
-        pattern:
-          /可凭\s*([A-Za-z0-9]{1,4}(?:\s*[-－]\s*[A-Za-z0-9]{1,4}){1,4})\s*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)/i,
+        pattern: new RegExp(
+          String.raw`可凭\s*(${SEGMENTED_CODE_SOURCE})\s*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)`,
+          'i'
+        ),
         groups: { pickupCode: 1, location: 2 },
+        explicitCode: true,
       },
       {
-        pattern:
-          /可凭\s*([A-Za-z0-9-]{4,16})\s*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)/i,
+        pattern: new RegExp(
+          String.raw`可凭\s*(${SIMPLE_CODE_SOURCE})\s*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)`,
+          'i'
+        ),
         groups: { pickupCode: 1, location: 2 },
+        explicitCode: true,
       },
       {
-        pattern:
-          /已到\s*([^，。；,;\n]{2,40})[，,]?\s*可凭\s*([A-Za-z0-9]{1,4}(?:\s*[-－]\s*[A-Za-z0-9]{1,4}){1,4})/i,
+        pattern: new RegExp(
+          String.raw`已到\s*([^，。；,;\n]{2,40})[，,]?\s*可凭\s*(${SEGMENTED_CODE_SOURCE})`,
+          'i'
+        ),
         groups: { pickupCode: 2, location: 1 },
+        explicitCode: true,
       },
     ],
   },
 
   // 丰巢快递柜
   {
-    courier: "丰巢",
+    courier: '丰巢',
     senderPatterns: [/丰巢/i, /fcbox/i],
     bodyPatterns: [
       {
-        pattern: /取件码[：:\s]*([A-Za-z0-9-]{4,12})[^]*?([^，。；,;\n]{2,40}(?:快递柜|自提柜))/i,
+        pattern: new RegExp(
+          String.raw`(?:取件码|取货码)[：:\s]*${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}(?:快递柜|自提柜))`,
+          'i'
+        ),
         groups: { pickupCode: 1, location: 2 },
+        explicitCode: true,
       },
       {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:快递柜|自提柜))[^]*?取件码[：:\s]*([A-Za-z0-9-]{4,12})/i,
+        pattern: new RegExp(
+          String.raw`(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:快递柜|自提柜))[^]*?(?:取件码|取货码)[：:\s]*${CODE_GROUP}`,
+          'i'
+        ),
         groups: { pickupCode: 2, location: 1 },
+        explicitCode: true,
       },
       {
-        pattern: /取件码[：:\s]*([A-Za-z0-9-]{4,12})/i,
+        pattern: new RegExp(String.raw`(?:取件码|取货码)[：:\s]*${CODE_GROUP}`, 'i'),
         groups: { pickupCode: 1 },
+        explicitCode: true,
       },
     ],
   },
 
   // 菜鸟驿站
   {
-    courier: "菜鸟",
+    courier: '菜鸟',
     senderPatterns: [/菜鸟/i, /cainiao/i],
     bodyPatterns: [
       {
-        pattern: /(?:已存入|已放在|已到)\s*([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
+        pattern: new RegExp(
+          String.raw`(?:已存入|已放在|已到)\s*([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))[^]*?(?:取件码|取货码|凭)[：:\s]*${CODE_GROUP}`,
+          'i'
+        ),
         groups: { pickupCode: 2, location: 1 },
+        explicitCode: true,
       },
       {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})[^]*?([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))/i,
+        pattern: new RegExp(
+          String.raw`(?:取件码|取货码|凭)[：:\s]*${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))`,
+          'i'
+        ),
         groups: { pickupCode: 1, location: 2 },
+        explicitCode: true,
       },
       {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
+        pattern: new RegExp(String.raw`(?:取件码|取货码|凭)[：:\s]*${CODE_GROUP}`, 'i'),
         groups: { pickupCode: 1 },
+        explicitCode: true,
       },
     ],
   },
 
-  // 顺丰速运
-  {
-    courier: "顺丰",
-    senderPatterns: [/顺丰/i, /sf[-_]?express/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})[^]*?([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))/i,
-        groups: { pickupCode: 1, location: 2 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 中通快递
-  {
-    courier: "中通",
-    senderPatterns: [/中通/i, /zto/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 圆通速递
-  {
-    courier: "圆通",
-    senderPatterns: [/圆通/i, /yto/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 韵达快递
-  {
-    courier: "韵达",
-    senderPatterns: [/韵达/i, /yunda/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 申通快递
-  {
-    courier: "申通",
-    senderPatterns: [/申通/i, /sto/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 极兔速递
-  {
-    courier: "极兔",
-    senderPatterns: [/极兔/i, /j&t/i, /jtexpress/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 京东快递
-  {
-    courier: "京东",
-    senderPatterns: [/京东/i, /jd/i],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
-
-  // 邮政/EMS
-  {
-    courier: "邮政",
-    senderPatterns: [/邮政/i, /ems/i, /11183/],
-    bodyPatterns: [
-      {
-        pattern: /(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:驿站|快递柜|代收点|服务站|自提柜))[^]*?(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 2, location: 1 },
-      },
-      {
-        pattern: /(?:取件码|凭)[：:\s]*([A-Za-z0-9-]{4,12})/i,
-        groups: { pickupCode: 1 },
-      },
-    ],
-  },
+  createStandardCourierTemplate('顺丰', [/顺丰/i, /sf[-_]?express/i]),
+  createStandardCourierTemplate('中通', [/中通/i, /\bzto\b/i]),
+  createStandardCourierTemplate('圆通', [/圆通/i, /\byto\b/i]),
+  createStandardCourierTemplate('韵达', [/韵达/i, /yunda/i]),
+  createStandardCourierTemplate('申通', [/申通/i, /\bsto\b/i]),
+  createStandardCourierTemplate('极兔', [/极兔/i, /j&t/i, /jtexpress/i]),
+  createStandardCourierTemplate('京东', [/京东/i, /\bjd\b/i]),
+  createStandardCourierTemplate('邮政', [/邮政/i, /\bems\b/i, /11183/, /11185/]),
+  createStandardCourierTemplate('德邦', [/德邦/i, /deppon/i]),
 ];

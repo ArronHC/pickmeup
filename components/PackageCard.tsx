@@ -1,12 +1,13 @@
 import React, { useRef, useState, useEffect, memo, useCallback } from 'react';
 import { PackageData } from '../types';
-import { getCourierDisplayLabel, getCourierIconSource } from '../services/courierIcons';
-import { motion } from 'framer-motion';
+import { getCourierDefinition, getCourierDisplayLabel } from '../services/courierIcons';
+import CourierBadge from './CourierBadge';
 
 interface PackageCardProps {
   pkg: PackageData;
   onToggleStatus: (id: string) => void;
   onDelete: (id: string) => void;
+  onEdit: (pkg: PackageData) => void;
   selectionMode?: boolean;
   selected?: boolean;
   onToggleSelect?: (id: string) => void;
@@ -14,24 +15,37 @@ interface PackageCardProps {
 
 const formatPackageDate = (timestamp: string): string => {
   const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  const isSameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+
+  const timeStr = `${date.getHours().toString().padStart(2, '0')}:${date
+    .getMinutes()
+    .toString()
+    .padStart(2, '0')}`;
+
+  if (isSameDay) {
+    return `今天 ${timeStr}`;
+  }
+  return `${date.getMonth() + 1}月${date.getDate()}日 ${timeStr}`;
+};
+
+const formatExpiresAt = (expiresAt: number): string => {
+  const date = new Date(expiresAt);
   return `${date.getMonth() + 1}月${date.getDate()}日 ${date
     .getHours()
     .toString()
     .padStart(2, '0')}:${date.getMinutes().toString().padStart(2, '0')}`;
 };
 
-const formatExpiresAt = (expiresAt: number): string => {
-  const expiresAtDate = new Date(expiresAt);
-  return `${expiresAtDate.getMonth() + 1}月${expiresAtDate.getDate()}日 ${expiresAtDate
-    .getHours()
-    .toString()
-    .padStart(2, '0')}:${expiresAtDate.getMinutes().toString().padStart(2, '0')}`;
-};
-
 const PackageCard: React.FC<PackageCardProps> = ({
   pkg,
   onToggleStatus,
   onDelete,
+  onEdit,
   selectionMode = false,
   selected = false,
   onToggleSelect,
@@ -39,8 +53,9 @@ const PackageCard: React.FC<PackageCardProps> = ({
   const formattedDate = formatPackageDate(pkg.timestamp);
   const formattedExpiresAt = pkg.expiresAt ? formatExpiresAt(pkg.expiresAt) : null;
   const [copied, setCopied] = useState(false);
+  const [showOriginal, setShowOriginal] = useState(false);
   const copyTimer = useRef<number | null>(null);
-  const courierIconSource = getCourierIconSource(pkg.courier);
+  const courierMeta = getCourierDefinition(pkg.courier);
   const courierLabel = getCourierDisplayLabel(pkg.courier);
   const isPicked = pkg.status === 'picked' || pkg.isPickedUp;
 
@@ -89,198 +104,230 @@ const PackageCard: React.FC<PackageCardProps> = ({
     onDelete(pkg.id);
   }, [onDelete, pkg.id]);
 
-  return (
-    <motion.div
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, x: 48, transition: { duration: 0.18, ease: 'easeOut' } }}
-      transition={{ duration: 0.16, ease: 'easeOut' }}
-      className={`package-card relative overflow-hidden rounded-[20px] glass-card border mb-4
-      ${
-        selected
-          ? 'border-blue-400/80 dark:border-blue-500/60 ring-2 ring-blue-500/20'
-          : 'border-white/60 dark:border-white/10'
-      }
-      ${
-        isPicked
-          ? 'bg-gray-100/40 dark:bg-gray-800/20 opacity-70'
-          : 'bg-white dark:bg-slate-800 shadow-sm'
-      }`}
-    >
-      <div className="flex p-5">
-        {selectionMode && (
-          <button
-            type="button"
-            onClick={handleToggleSelect}
-            className="mr-3 mt-1 flex-shrink-0 active-scale"
-            aria-label={selected ? '取消选择' : '选择'}
-          >
-            <div
-              className={`w-6 h-6 rounded-full border-2 flex items-center justify-center transition-colors
-              ${
-                selected
-                  ? 'bg-blue-600 border-blue-600 text-white'
-                  : 'border-gray-300 dark:border-gray-500'
-              }`}
-            >
-              {selected && (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 20" fill="currentColor" className="w-3.5 h-3.5">
-                  <path
-                    fillRule="evenodd"
-                    d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-              )}
-            </div>
-          </button>
-        )}
+  const handleEditClick = useCallback(() => {
+    onEdit(pkg);
+  }, [onEdit, pkg]);
 
-        <div className="flex-1 min-w-0">
-          <div className="flex items-center gap-2 mb-2">
-            <div className="flex items-center gap-1.5 min-w-0">
-              <div className="w-7 h-7 rounded-lg bg-gray-100 dark:bg-white/10 flex items-center justify-center overflow-hidden flex-shrink-0">
-                {courierIconSource ? (
-                  <img
-                    src={courierIconSource}
-                    alt={courierLabel}
-                    className="w-5 h-5 object-contain"
-                    loading="lazy"
-                    decoding="async"
-                  />
-                ) : (
+  return (
+    <article
+      className={`relative overflow-hidden rounded-2xl glass-card border mb-3 transition-shadow duration-150 ${
+        selected
+          ? 'border-blue-500 ring-2 ring-blue-500/20'
+          : 'border-slate-200/80 dark:border-slate-800'
+      } ${isPicked ? 'opacity-75 bg-slate-50 dark:bg-slate-900/60' : 'shadow-sm'}`}
+    >
+      {/* 品牌左侧强调条 */}
+      <div
+        className="absolute left-0 top-0 bottom-0 w-1"
+        style={{ backgroundColor: isPicked ? '#94A3B8' : courierMeta.accentColor }}
+        aria-hidden="true"
+      />
+
+      <div className="pl-4 pr-3.5 py-3.5">
+        <div className="flex items-start gap-3">
+          {selectionMode && (
+            <button
+              type="button"
+              onClick={handleToggleSelect}
+              className="mt-1 flex-shrink-0 active-scale"
+              aria-label={selected ? '取消选择' : '选择'}
+            >
+              <div
+                className={`w-5 h-5 rounded-full border-2 flex items-center justify-center transition-colors ${
+                  selected
+                    ? 'bg-blue-600 border-blue-600 text-white'
+                    : 'border-slate-300 dark:border-slate-600'
+                }`}
+              >
+                {selected && (
                   <svg
                     xmlns="http://www.w3.org/2000/svg"
                     viewBox="0 0 20 20"
                     fill="currentColor"
-                    className="w-3.5 h-3.5 text-gray-400"
+                    className="w-3.5 h-3.5"
                   >
-                    <path d="M3.5 3.75A.75.75 0 014.25 3h11.5a.75.75 0 01.75.75v3.026a2.25 2.25 0 00-.75-.126H4.25a2.25 2.25 0 00-.75.126V3.75zM3.5 9.25v7A.75.75 0 004.25 17h11.5a.75.75 0 00.75-.75v-7a.75.75 0 00-.75-.75H4.25a.75.75 0 00-.75.75z" />
+                    <path
+                      fillRule="evenodd"
+                      d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z"
+                      clipRule="evenodd"
+                    />
                   </svg>
                 )}
               </div>
-              <span className="text-xs font-semibold text-gray-700 dark:text-gray-200 truncate">
-                {courierLabel}
-              </span>
-            </div>
-            <span className="text-xs text-gray-500 dark:text-gray-400 font-medium ml-auto flex-shrink-0">
-              {formattedDate}
-            </span>
-          </div>
-
-          {isPicked && formattedExpiresAt && (
-            <div className="text-[11px] text-amber-600 dark:text-amber-400 font-medium mb-1">
-              过期时间 {formattedExpiresAt}
-            </div>
+            </button>
           )}
 
-          <div className="my-1.5">
-            <div className="text-[10px] text-gray-400 dark:text-gray-500 font-medium uppercase tracking-wider mb-0.5">
-              取件码 · 点击复制
+          <div className="flex-1 min-w-0">
+            {/* 头部：快递商图标 + 名称 + 到达时间 */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <CourierBadge courier={pkg.courier} size="md" />
+                <div className="min-w-0">
+                  <div className="flex items-center gap-1.5">
+                    <span className="text-[13px] font-semibold text-slate-800 dark:text-slate-100 truncate">
+                      {courierLabel}
+                    </span>
+                    {isPicked && formattedExpiresAt && (
+                      <span className="text-[10px] px-1.5 py-0.5 rounded-md bg-amber-100/80 dark:bg-amber-900/40 text-amber-700 dark:text-amber-300 font-medium flex-shrink-0">
+                        {formattedExpiresAt} 过期
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-400 dark:text-slate-500">
+                    {formattedDate}
+                  </div>
+                </div>
+              </div>
+
+              {!selectionMode && (
+                <button
+                  type="button"
+                  onClick={handleToggleStatusClick}
+                  aria-label={isPicked ? '恢复为待取件' : '标记为已取件'}
+                  className={`px-3 py-1.5 rounded-full text-xs font-semibold flex items-center gap-1 active-scale flex-shrink-0 ${
+                    isPicked
+                      ? 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
+                      : 'bg-emerald-500 text-white shadow-sm shadow-emerald-500/25'
+                  }`}
+                >
+                  {isPicked ? (
+                    <>
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        viewBox="0 0 20 20"
+                        fill="currentColor"
+                        className="w-3.5 h-3.5"
+                      >
+                        <path
+                          fillRule="evenodd"
+                          d="M7.793 2.232a.75.75 0 01-.025 1.06L3.622 7.25h10.003a5.375 5.375 0 010 10.75H10.75a.75.75 0 010-1.5h2.875a3.875 3.875 0 000-7.75H3.622l4.146 3.957a.75.75 0 01-1.036 1.085l-5.5-5.25a.75.75 0 010-1.085l5.5-5.25a.75.75 0 011.06.025z"
+                          clipRule="evenodd"
+                        />
+                      </svg>
+                      恢复
+                    </>
+                  ) : (
+                    <>
+                      <svg
+                        xmlns="http://www.w3.org/2000/svg"
+                        viewBox="0 0 20 20"
+                        fill="currentColor"
+                        className="w-3.5 h-3.5"
+                      >
+                        <path
+                          fillRule="evenodd"
+                          d="M16.704 4.153a.75.75 0 01.143 1.052l-8 10.5a.75.75 0 01-1.127.075l-4.5-4.5a.75.75 0 011.06-1.06l3.894 3.893 7.48-9.817a.75.75 0 011.05-.143z"
+                          clipRule="evenodd"
+                        />
+                      </svg>
+                      已取件
+                    </>
+                  )}
+                </button>
+              )}
             </div>
+
+            {/* 核心取件码区域 */}
             <button
               type="button"
               onClick={handleCopy}
-              title="点击复制取件码"
-              className={`text-left text-3xl font-bold tracking-tight font-sans transition-colors active-scale
-                ${
+              aria-label={`复制取件码 ${pkg.pickupCode}`}
+              className="mt-2.5 w-full text-left px-3 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/60 dark:border-slate-700/60 flex items-center justify-between gap-2 active-scale"
+            >
+              <span
+                className={`text-[26px] leading-tight font-bold font-mono tracking-wider truncate ${
                   isPicked
-                    ? 'text-gray-400 dark:text-gray-600 line-through decoration-2'
-                    : 'text-gray-900 dark:text-white drop-shadow-sm hover:text-blue-700 dark:hover:text-blue-300'
+                    ? 'text-slate-400 dark:text-slate-500 line-through decoration-2'
+                    : 'text-slate-900 dark:text-white'
                 }`}
-            >
-              {pkg.pickupCode}
+              >
+                {pkg.pickupCode}
+              </span>
+              <span
+                className={`text-[11px] font-semibold px-2 py-1 rounded-lg flex-shrink-0 ${
+                  copied
+                    ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/40 dark:text-emerald-300'
+                    : 'bg-white dark:bg-slate-700 text-slate-500 dark:text-slate-300 shadow-sm'
+                }`}
+              >
+                {copied ? '已复制 ✓' : '复制'}
+              </span>
             </button>
-            {copied && (
-              <div className="mt-1 text-xs font-semibold text-green-600 dark:text-green-400">
-                已复制
-              </div>
-            )}
-          </div>
 
-          <div className="mt-3 flex items-center gap-1.5 text-gray-600 dark:text-gray-300">
-            <svg
-              xmlns="http://www.w3.org/2000/svg"
-              viewBox="0 0 20 20"
-              fill="currentColor"
-              className="w-4 h-4 flex-shrink-0 opacity-70"
-            >
-              <path
-                fillRule="evenodd"
-                d="M9.69 18.933l.003.001C9.89 19.02 10 19 10 19s.11.02.308-.066l.002-.001.006-.003.018-.008a5.741 5.741 0 00.281-.14c.186-.096.446-.24.757-.433.62-.384 1.445-.966 2.274-1.765C15.302 14.988 17 12.493 17 9A7 7 0 103 9c0 3.492 1.698 5.988 3.355 7.584a13.731 13.731 0 002.273 1.765 11.842 11.842 0 00.976.544l.062.029.006.003.002.001.003.001a.79.79 0 00.01 0zM10 11a2 2 0 100-4 2 2 0 000 4z"
-                clipRule="evenodd"
-              />
-            </svg>
-            <span className="text-sm font-medium truncate opacity-90">{pkg.location}</span>
-          </div>
-
-          {pkg.address && (
-            <div className="mt-2 flex items-start gap-1.5 text-gray-500 dark:text-gray-400">
+            {/* 地点与地址 */}
+            <div className="mt-2.5 flex items-start gap-1.5 text-slate-700 dark:text-slate-200">
               <svg
                 xmlns="http://www.w3.org/2000/svg"
                 viewBox="0 0 20 20"
                 fill="currentColor"
-                className="w-4 h-4 flex-shrink-0 opacity-70 mt-0.5"
+                className="w-4 h-4 flex-shrink-0 text-blue-500 mt-0.5"
               >
                 <path
                   fillRule="evenodd"
-                  d="M10 18a.75.75 0 01-.75-.75v-1.5a.75.75 0 011.5 0V17.5A.75.75 0 0110 18zm0-4a.75.75 0 01-.75-.75v-6a.75.75 0 011.5 0v6A.75.75 0 0110 14zm0-9.5a.75.75 0 01.75.75V6a.75.75 0 01-1.5 0V5.25A.75.75 0 0110 4.5z"
+                  d="M9.69 18.933l.003.001C9.89 19.02 10 19 10 19s.11.02.308-.066l.002-.001.006-.003.018-.008a5.741 5.741 0 00.281-.14c.186-.096.446-.24.757-.433.62-.384 1.445-.966 2.274-1.765C15.302 14.988 17 12.493 17 9A7 7 0 103 9c0 3.492 1.698 5.988 3.355 7.584a13.731 13.731 0 002.273 1.765 11.842 11.842 0 00.976.544l.062.029.006.003.002.001.003.001a.79.79 0 00.01 0zM10 11a2 2 0 100-4 2 2 0 000 4z"
                   clipRule="evenodd"
                 />
               </svg>
-              <span className="text-xs leading-relaxed">{pkg.address}</span>
+              <div className="min-w-0 flex-1">
+                <p className="text-[13.5px] font-medium leading-snug break-words">
+                  {pkg.location}
+                </p>
+                {pkg.address && (
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-snug break-words">
+                    {pkg.address}
+                  </p>
+                )}
+              </div>
             </div>
-          )}
-        </div>
 
-        {!selectionMode && (
-          <div className="flex flex-col justify-center pl-4 border-l border-gray-100 dark:border-white/10 ml-2 gap-3">
-            <button
-              type="button"
-              onClick={handleToggleStatusClick}
-              className={`w-11 h-11 rounded-full flex items-center justify-center transition-colors shadow-sm active-scale
-              ${
-                isPicked
-                  ? 'bg-yellow-100 dark:bg-yellow-900/30 text-yellow-600 dark:text-yellow-500'
-                  : 'bg-green-100 dark:bg-green-900/30 text-green-600 dark:text-green-400 hover:bg-green-200 dark:hover:bg-green-800/40'
-              }`}
-            >
-              {isPicked ? (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
-                  <path
-                    fillRule="evenodd"
-                    d="M9.53 2.47a.75.75 0 010 1.06L4.81 8.25H15a6.75 6.75 0 010 13.5h-3a.75.75 0 010-1.5h3a5.25 5.25 0 100-10.5H4.81l4.72 4.72a.75.75 0 11-1.06 1.06l-6-6a.75.75 0 010-1.06l6-6a.75.75 0 011.06 0z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-              ) : (
-                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-6 h-6">
-                  <path
-                    fillRule="evenodd"
-                    d="M2.25 12c0-5.385 4.365-9.75 9.75-9.75s9.75 4.365 9.75 9.75-4.365 9.75-9.75 9.75S2.25 17.385 2.25 12zm13.36-1.814a.75.75 0 10-1.22-.872l-3.236 4.53L9.53 12.22a.75.75 0 00-1.06 1.06l2.25 2.25a.75.75 0 001.14-.094l3.75-5.25z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-              )}
-            </button>
+            {/* 底部轻量工具行：查看原文 / 编辑 / 删除 */}
+            {!selectionMode && (
+              <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
+                <div className="flex items-center gap-3">
+                  {pkg.originalText && (
+                    <button
+                      type="button"
+                      onClick={() => setShowOriginal((prev) => !prev)}
+                      className="flex items-center gap-1 hover:text-slate-800 dark:hover:text-slate-200 active-scale"
+                    >
+                      <span>{showOriginal ? '收起短信' : '查看短信'}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleEditClick}
+                    aria-label="编辑包裹信息"
+                    className="hover:text-blue-600 dark:hover:text-blue-400 active-scale"
+                  >
+                    编辑
+                  </button>
+                </div>
 
-            <button
-              type="button"
-              onClick={handleDeleteClick}
-              className="w-11 h-11 rounded-full flex items-center justify-center bg-red-100/50 dark:bg-red-900/20 text-red-500 dark:text-red-400 hover:bg-red-200/50 dark:hover:bg-red-900/40 transition-colors active-scale"
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="currentColor" className="w-5 h-5">
-                <path
-                  fillRule="evenodd"
-                  d="M16.5 4.478v.227a48.816 48.816 0 013.878.512.75.75 0 11-.256 1.478l-.209-.035-1.005 13.07a3 3 0 01-2.991 2.77H8.084a3 3 0 01-2.991-2.77L4.087 6.66l-.209.035a.75.75 0 01-.256-1.478A48.567 48.567 0 017.5 4.705v-.227c0-1.564 1.213-2.9 2.816-2.951a52.662 52.662 0 013.369 0c1.603.051 2.815 1.387 2.815 2.951zm-6.136-1.452a51.196 51.196 0 013.273 0C14.39 3.05 15 3.684 15 4.478v.113a49.488 49.488 0 00-6 0v-.113c0-.794.609-1.428 1.364-1.452zm-.355 5.945a.75.75 0 10-1.5.058l.347 9a.75.75 0 101.499-.058l-.346-9zm5.48.058a.75.75 0 10-1.498-.058l-.347 9a.75.75 0 001.5.058l.345-9z"
-                  clipRule="evenodd"
-                />
-              </svg>
-            </button>
+                <button
+                  type="button"
+                  onClick={handleDeleteClick}
+                  aria-label="删除包裹"
+                  className="text-rose-500/80 dark:text-rose-400/80 hover:text-rose-600 active-scale"
+                >
+                  删除
+                </button>
+              </div>
+            )}
+
+            {showOriginal && pkg.originalText && (
+              <div className="mt-2 p-2.5 rounded-xl bg-slate-100/80 dark:bg-slate-800/90 text-xs text-slate-600 dark:text-slate-300 leading-relaxed break-all select-text">
+                {pkg.sender && (
+                  <div className="text-[11px] font-semibold text-slate-400 dark:text-slate-500 mb-1">
+                    发件人：{pkg.sender}
+                  </div>
+                )}
+                {pkg.originalText}
+              </div>
+            )}
           </div>
-        )}
+        </div>
       </div>
-    </motion.div>
+    </article>
   );
 };
 
@@ -291,6 +338,7 @@ function arePackageCardPropsEqual(previous: PackageCardProps, next: PackageCardP
     previous.selected === next.selected &&
     previous.onToggleStatus === next.onToggleStatus &&
     previous.onDelete === next.onDelete &&
+    previous.onEdit === next.onEdit &&
     previous.onToggleSelect === next.onToggleSelect
   );
 }

@@ -1,5 +1,4 @@
-// 统一信息提取服务入口
-// 完全本地化，无 AI API / OCR 依赖
+// 统一信息提取服务入口（完全本地化）
 
 import { ExtractedInfo } from '../types';
 import { matchTemplates } from './templateEngine';
@@ -7,24 +6,43 @@ import {
   isLikelyPickupMessage,
   extractPickupCode,
   extractInfosHeuristically,
+  dedupeInfos,
 } from './pickupTextRules';
 import { detectCourierName } from './courierIcons';
 
-// 从文本提取取件信息（同步，便于批量导入时避免无意义的 microtask 切换）
-// 流程：快递短信判定 → 模板匹配 → 规则兜底
-export const extractInfoFromTextSync = (text: string): ExtractedInfo => {
+export interface ExtractTextOptions {
+  senderHint?: string;
+}
+
+/**
+ * 从短信文本提取全部取件包裹（支持单条短信包含多个取件码）
+ * 流程：快递短信判定 → 模板匹配 → 规则兜底
+ */
+export const extractInfosFromTextSync = (
+  text: string,
+  options?: ExtractTextOptions
+): ExtractedInfo[] => {
   if (!isLikelyPickupMessage(text)) {
     throw new Error('该短信不是快递取件通知');
   }
 
-  const templateResult = matchTemplates(text);
+  const senderHint = options?.senderHint;
+  const templateResult = matchTemplates(text, senderHint);
   if (templateResult.matched && templateResult.pickupCode) {
-    return {
-      pickupCode: templateResult.pickupCode,
-      location: templateResult.location || '未知',
-      courier: detectCourierName(text, templateResult.courier),
-      ...(templateResult.address ? { address: templateResult.address } : {}),
-    };
+    const location = templateResult.location || '未知';
+    const courier = detectCourierName(text, templateResult.courier, location, senderHint);
+    const codes = templateResult.pickupCodes?.length
+      ? templateResult.pickupCodes
+      : [templateResult.pickupCode];
+
+    return dedupeInfos(
+      codes.map((pickupCode) => ({
+        pickupCode,
+        location,
+        courier,
+        ...(templateResult.address ? { address: templateResult.address } : {}),
+      }))
+    );
   }
 
   const fallbackPickupCode = extractPickupCode(text);
@@ -37,12 +55,20 @@ export const extractInfoFromTextSync = (text: string): ExtractedInfo => {
     throw new Error('识别失败：未提取到取件码');
   }
 
-  const first = infos[0];
-  return {
-    ...first,
-    courier: detectCourierName(text, first.courier),
-  };
+  return dedupeInfos(
+    infos.map((item) => ({
+      ...item,
+      courier: detectCourierName(text, item.courier, item.location, senderHint),
+    }))
+  );
 };
 
-export const extractInfoFromText = async (text: string): Promise<ExtractedInfo> =>
-  extractInfoFromTextSync(text);
+export const extractInfoFromTextSync = (
+  text: string,
+  options?: ExtractTextOptions
+): ExtractedInfo => extractInfosFromTextSync(text, options)[0];
+
+export const extractInfoFromText = async (
+  text: string,
+  options?: ExtractTextOptions
+): Promise<ExtractedInfo> => extractInfoFromTextSync(text, options);
