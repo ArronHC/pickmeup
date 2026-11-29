@@ -1,0 +1,108 @@
+[
+  {
+    "name": "顺丰",
+    "query": "顺丰快递",
+    "ok": true,
+    "file": "shunfeng.svg",
+    "title": "顺丰快递",
+    "score": 428,
+    "ratio": 1,
+    "bytes": 1822
+  },
+  {
+    "name": "中通",
+    "query": "中通快递",
+    "ok": true,
+    "file": "zhongtong.svg",
+    "title": "zto 中通",
+    "score": 460,
+    "ratio": 1,
+    "bytes": 3169
+  },
+  {
+    "name": "圆通",
+    "query": "圆通快递",
+    "ok": true,
+    "file": "yuantong.svg",
+    "title": "圆通快递",
+    "score": 430,
+    "ratio": 1,
+    "bytes": 1723
+  },
+  {
+    "name": "韵达",
+    "query": "韵达快递",
+    "ok": true,
+    "file": "yunda.svg",
+    "title": "韵达快递",
+    "score": 428,
+    "ratio": 1,
+    "bytes": 1874
+  },
+  {
+    "name": "申通",
+    "query": "申通快递",
+    "ok": true,
+    "file": "shentong.svg",
+    "title": "申通快递",
+    "score": 428,
+    "ratio": 1,
+    "bytes": 2044
+  },
+  {
+    "name": "极兔",
+    "query": "极兔快递",
+    "ok": true,
+    "file": "jitu.svg",
+    "title": "极兔快递",
+    "score": 434,
+    "ratio": 1,
+    "bytes": 1748
+  },
+  {
+    "name": "京东",
+    "query": "京东快递",
+    "ok": true,
+    "file": "jingdong.svg",
+    "title": "京东快递",
+    "score": 428,
+    "ratio": 1,
+    "bytes": 1367
+  },
+  {
+    "name": "邮政",
+    "query": "中国邮政",
+    "ok": true,
+    "file": "youzheng.svg",
+    "title": "中国邮政",
+    "score": 403,
+    "ratio": 1,
+    "bytes": 1310
+  },
+  {
+    "name": "菜鸟",
+    "query": "菜鸟驿站",
+    "ok": true,
+    "file": "cainiao.svg",
+    "title": "二维_菜鸟驿站",
+    "score": 431,
+    "ratio": 1,
+    "bytes": 2105
+  },
+  {
+    "name": "丰巢",
+    "query": "丰巢快递柜",
+    "ok": false,
+    "reason": "no-items"
+  },
+  {
+    "name": "德邦",
+    "query": "德邦快递",
+    "ok": true,
+    "file": "debang.svg",
+    "title": "德邦快递",
+    "score": 433,
+    "ratio": 1,
+    "bytes": 515
+  }
+]

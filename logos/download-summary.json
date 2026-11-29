@@ -1,0 +1,102 @@
+[
+  {
+    "name": "顺丰",
+    "ok": true,
+    "file": "shunfeng.svg",
+    "title": "顺丰logo",
+    "score": 238,
+    "query": "顺丰logo",
+    "bytes": 2350
+  },
+  {
+    "name": "中通",
+    "ok": true,
+    "file": "zhongtong.svg",
+    "title": "中通logo",
+    "score": 228,
+    "query": "中通logo",
+    "bytes": 3248
+  },
+  {
+    "name": "圆通",
+    "ok": true,
+    "file": "yuantong.svg",
+    "title": "圆通logo",
+    "score": 238,
+    "query": "圆通logo",
+    "bytes": 4919
+  },
+  {
+    "name": "韵达",
+    "ok": true,
+    "file": "yunda.svg",
+    "title": "韵达LOGO-app 配色",
+    "score": 128,
+    "query": "韵达logo",
+    "bytes": 9383
+  },
+  {
+    "name": "申通",
+    "ok": true,
+    "file": "shentong.svg",
+    "title": "logo",
+    "score": 125,
+    "query": "申通logo",
+    "bytes": 1287
+  },
+  {
+    "name": "极兔",
+    "ok": true,
+    "file": "jitu.svg",
+    "title": "极兔logo_红色",
+    "score": 203,
+    "query": "极兔logo",
+    "bytes": 6263
+  },
+  {
+    "name": "京东",
+    "ok": true,
+    "file": "jingdong.svg",
+    "title": "icon_logo",
+    "score": 135,
+    "query": "京东快递logo",
+    "bytes": 5620
+  },
+  {
+    "name": "邮政",
+    "ok": true,
+    "file": "youzheng.svg",
+    "title": "logo",
+    "score": 105,
+    "query": "EMS logo",
+    "bytes": 6181
+  },
+  {
+    "name": "菜鸟",
+    "ok": false,
+    "reason": "no-result"
+  },
+  {
+    "name": "丰巢",
+    "ok": false,
+    "reason": "browse open https://www.iconfont.cn/search/index?searchType=icon&q=%E4%B8%B0%E5%B7%A2logo --local --headed --timeout 60000 failed: Update available: 0.8.0 -> 0.9.5.\nRun:\n  npm i -g browse@latest\n    Error: Navigation was superseded by a new request\n"
+  },
+  {
+    "name": "德邦",
+    "ok": true,
+    "file": "debang.svg",
+    "title": "YQ-菜鸟驿站logo",
+    "score": 103,
+    "query": "德邦logo",
+    "bytes": 3069
+  },
+  {
+    "name": "app",
+    "ok": true,
+    "file": "app-logo.svg",
+    "title": "待取包裹icon菜鸟",
+    "score": 126,
+    "query": "包裹icon",
+    "bytes": 1254
+  }
+]
