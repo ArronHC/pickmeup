@@ -32,12 +32,6 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.google.android.gms.tasks.Tasks;
-import com.google.mlkit.vision.common.InputImage;
-import com.google.mlkit.vision.text.Text;
-import com.google.mlkit.vision.text.TextRecognition;
-import com.google.mlkit.vision.text.TextRecognizer;
-import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -52,13 +46,12 @@ import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.TimeUnit;
 
 /**
  * 隐私优先的本地离线 OCR 插件：
  * 1. 不申请任何相册/图库全局读取权限，仅通过 Android 系统照片选择器或系统分享接收用户主动导入的图片；
- * 2. 对导入图片执行方向校正、智能分辨率归一化、暗色模式自适应反相与长截图重叠切片，再通过 ML Kit 中文识别；
- * 3. 输出按视觉阅读顺序重建的文本以及带坐标/行高的结构化行数据，供前端精准提取并交由用户确认。
+ * 2. 对导入图片执行方向校正、智能分辨率归一化、暗色模式自适应反相与长截图重叠切片，再通过离线 PP-OCRv4 (ONNX Runtime) 识别；
+ * 3. 输出按视觉阅读顺序重建的文本以及带坐标/行高的结构化行数据，供前端二维布局聚类与精准提取。
  */
 @CapacitorPlugin(name = "OcrReader")
 public class OcrPlugin extends Plugin {
@@ -69,13 +62,14 @@ public class OcrPlugin extends Plugin {
     private static final int PREVIEW_SIZE_PX = 1080;
     private static final int PREVIEW_QUALITY = 84;
     private static final int OCR_TARGET_MAX_WIDTH = 1440;
-    private static final int OCR_TARGET_MIN_WIDTH = 960;
+    private static final int OCR_TARGET_MIN_WIDTH = 1200;
     private static final int OCR_MAX_TOTAL_HEIGHT = 9600;
-    private static final int OCR_TILE_HEIGHT = 1400;
-    private static final int OCR_TILE_OVERLAP = 260;
-    private static final int OCR_TILE_TRIGGER_HEIGHT = 1700;
+    private static final int OCR_TILE_HEIGHT = 1600;
+    private static final int OCR_TILE_OVERLAP = 320;
+    private static final int OCR_TILE_TRIGGER_HEIGHT = 2800;
+    private static final float OCR_TILE_TRIGGER_ASPECT = 2.55f;
+    private static final int OCR_SEAM_EDGE_MARGIN = 10;
     private static final int OCR_BORDER_PADDING = 28;
-    private static final long OCR_TIMEOUT_SECONDS = 30L;
     private static final long TEMP_FILE_TTL_MS = 24L * 60L * 60L * 1000L;
 
     private final ExecutorService workerExecutor = Executors.newSingleThreadExecutor();
@@ -83,7 +77,7 @@ public class OcrPlugin extends Plugin {
     private final Object pickLock = new Object();
     private final Object shareStateLock = new Object();
 
-    private TextRecognizer textRecognizer;
+    private PpOcrEngine ocrEngine;
     private ActivityResultLauncher<PickVisualMediaRequest> pickImagesLauncher;
     private PluginCall pendingPickCall;
     private int pendingPickLimit = MAX_PICK_IMAGES;
@@ -133,9 +127,9 @@ public class OcrPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         synchronized (recognizerLock) {
-            if (textRecognizer != null) {
-                textRecognizer.close();
-                textRecognizer = null;
+            if (ocrEngine != null) {
+                ocrEngine.close();
+                ocrEngine = null;
             }
         }
         synchronized (pickLock) {
@@ -318,8 +312,8 @@ public class OcrPlugin extends Plugin {
 
                 int imgWidth = sourceBitmap.getWidth();
                 int imgHeight = sourceBitmap.getHeight();
-                TextRecognizer recognizer = getOrCreateTextRecognizer();
-                List<RecognizedLine> rawLines = runEnhancedOcr(sourceBitmap, recognizer);
+                PpOcrEngine engine = getOrCreateOcrEngine();
+                List<RecognizedLine> rawLines = runEnhancedOcr(sourceBitmap, engine);
                 List<RecognizedLine> orderedLines = orderLinesWithColumnAwareness(rawLines, imgWidth, imgHeight);
 
                 StringBuilder textBuilder = new StringBuilder();
@@ -581,10 +575,16 @@ public class OcrPlugin extends Plugin {
             float ratio = (float) OCR_TARGET_MAX_WIDTH / (float) targetW;
             targetW = OCR_TARGET_MAX_WIDTH;
             targetH = Math.max(1, Math.round(targetH * ratio));
-        } else if (targetW < 720) {
-            float scale = Math.min(2.2f, (float) OCR_TARGET_MIN_WIDTH / (float) targetW);
-            targetW = Math.max(1, Math.round(targetW * scale));
-            targetH = Math.max(1, Math.round(targetH * scale));
+        } else {
+            // 双栏宽图（如左右对比截屏）字体像素偏小，放宽到 1440px；普通低清截屏（< 1080px）温和放大至 ~1200px（上限 2.0x）
+            boolean isWideOrSplit = origH > 0 && ((float) origW / (float) origH) >= 0.72f;
+            int desiredMinWidth = isWideOrSplit ? OCR_TARGET_MAX_WIDTH : OCR_TARGET_MIN_WIDTH;
+            int triggerWidth = isWideOrSplit ? OCR_TARGET_MAX_WIDTH : 1080;
+            if (targetW < triggerWidth) {
+                float scale = Math.min(2.0f, (float) desiredMinWidth / (float) targetW);
+                targetW = Math.max(1, Math.round(targetW * scale));
+                targetH = Math.max(1, Math.round(targetH * scale));
+            }
         }
 
         if (targetH > OCR_MAX_TOTAL_HEIGHT) {
@@ -597,18 +597,20 @@ public class OcrPlugin extends Plugin {
     }
 
     /**
-     * 对整图或长截图切片执行增强 OCR：
-     * - 手机整屏/长截图按 1400px 切片（260px 重叠）避免 ML Kit 内部大幅降采样压糊小字；
-     * - 每个切片独立判断是否属于暗黑模式，自动反相并轻度增强对比度，四周补充白边避免贴边漏字。
+     * 对整图或真正的超长截图执行增强 OCR：
+     * - 普通单屏截图（高宽比 <= 2.55 或高度 <= 2600）直接整图一次识别，杜绝切片接缝腰斩文字（如 K-3-2479）；
+     * - 真正的长截图按 1600px 切片（320px 重叠），丢弃紧贴切片裁切线的残缺行，并按空间 IoU 去重。
      */
-    private List<RecognizedLine> runEnhancedOcr(Bitmap fullBitmap, TextRecognizer recognizer)
+    private List<RecognizedLine> runEnhancedOcr(Bitmap fullBitmap, PpOcrEngine engine)
         throws Exception {
         int width = fullBitmap.getWidth();
         int height = fullBitmap.getHeight();
 
-        boolean shouldTile = height > OCR_TILE_TRIGGER_HEIGHT && height > Math.round(width * 1.55f);
+        boolean shouldTile =
+            height > OCR_TILE_TRIGGER_HEIGHT &&
+            ((float) height / (float) Math.max(1, width)) > OCR_TILE_TRIGGER_ASPECT;
         if (!shouldTile) {
-            return recognizeBitmapSlice(fullBitmap, 0, recognizer);
+            return recognizeBitmapSlice(fullBitmap, 0, false, false, engine);
         }
 
         List<RecognizedLine> collected = new ArrayList<>();
@@ -616,16 +618,24 @@ public class OcrPlugin extends Plugin {
         int y = 0;
         while (y < height) {
             int sliceH = Math.min(OCR_TILE_HEIGHT, height - y);
+            boolean hasTopSeam = y > 0;
+            boolean hasBottomSeam = (y + sliceH) < height;
             Bitmap slice = Bitmap.createBitmap(fullBitmap, 0, y, width, sliceH);
             try {
-                List<RecognizedLine> sliceLines = recognizeBitmapSlice(slice, y, recognizer);
+                List<RecognizedLine> sliceLines = recognizeBitmapSlice(
+                    slice,
+                    y,
+                    hasTopSeam,
+                    hasBottomSeam,
+                    engine
+                );
                 mergeDeduplicatedLines(collected, sliceLines);
             } finally {
                 if (!slice.isRecycled()) {
                     slice.recycle();
                 }
             }
-            if (y + sliceH >= height) {
+            if (!hasBottomSeam) {
                 break;
             }
             y += step;
@@ -636,34 +646,34 @@ public class OcrPlugin extends Plugin {
     private List<RecognizedLine> recognizeBitmapSlice(
         Bitmap slice,
         int yOffset,
-        TextRecognizer recognizer
+        boolean hasTopSeam,
+        boolean hasBottomSeam,
+        PpOcrEngine engine
     ) throws Exception {
         Bitmap prepared = preprocessSliceForOcr(slice);
+        int sliceHeight = slice.getHeight();
         try {
-            InputImage inputImage = InputImage.fromBitmap(prepared, 0);
-            Text visionText = Tasks.await(
-                recognizer.process(inputImage),
-                OCR_TIMEOUT_SECONDS,
-                TimeUnit.SECONDS
-            );
-            List<RecognizedLine> lines = new ArrayList<>();
-            if (visionText == null) {
-                return lines;
-            }
-            for (Text.TextBlock block : visionText.getTextBlocks()) {
-                for (Text.Line line : block.getLines()) {
-                    String text = line.getText() != null ? line.getText().trim() : "";
-                    if (text.isEmpty()) {
-                        continue;
-                    }
-                    Rect box = line.getBoundingBox();
-                    int left = box != null ? Math.max(0, box.left - OCR_BORDER_PADDING) : 0;
-                    int top = box != null ? Math.max(0, box.top - OCR_BORDER_PADDING) + yOffset : yOffset;
-                    int right = box != null ? Math.max(left + 1, box.right - OCR_BORDER_PADDING) : slice.getWidth();
-                    int bottom = box != null ? Math.max(top + 1, box.bottom - OCR_BORDER_PADDING + yOffset) : (yOffset + 24);
-                    float confidence = line.getConfidence();
-                    lines.add(new RecognizedLine(text, left, top, right, bottom, confidence));
+            List<PpOcrEngine.TextBoxResult> boxes = engine.recognize(prepared);
+            List<RecognizedLine> lines = new ArrayList<>(boxes.size());
+            for (PpOcrEngine.TextBoxResult box : boxes) {
+                String text = box.text != null ? box.text.trim() : "";
+                if (text.isEmpty()) {
+                    continue;
                 }
+                int localTop = Math.max(0, box.top - OCR_BORDER_PADDING);
+                int localBottom = Math.min(sliceHeight, Math.max(localTop + 1, box.bottom - OCR_BORDER_PADDING));
+                // 丢弃紧贴切片接缝处被腰斩的残缺行（相邻切片重叠区内已有完整该行）
+                if (hasTopSeam && localTop <= OCR_SEAM_EDGE_MARGIN) {
+                    continue;
+                }
+                if (hasBottomSeam && localBottom >= sliceHeight - OCR_SEAM_EDGE_MARGIN) {
+                    continue;
+                }
+                int left = Math.max(0, box.left - OCR_BORDER_PADDING);
+                int top = localTop + yOffset;
+                int right = Math.max(left + 1, box.right - OCR_BORDER_PADDING);
+                int bottom = localBottom + yOffset;
+                lines.add(new RecognizedLine(text, left, top, right, bottom, box.confidence));
             }
             return lines;
         } finally {
@@ -683,7 +693,7 @@ public class OcrPlugin extends Plugin {
 
         Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
         if (isDarkMode) {
-            float c = 1.18f;
+            float c = 1.15f;
             float offset = 255f * c + (1f - c) * 127.5f;
             ColorMatrix cm = new ColorMatrix(new float[] {
                 -c,  0f,  0f, 0f, offset,
@@ -692,18 +702,8 @@ public class OcrPlugin extends Plugin {
                  0f,  0f,  0f, 1f, 0f
             });
             paint.setColorFilter(new ColorMatrixColorFilter(cm));
-        } else {
-            // 轻度提升对比度，减少浅灰文字（如菜鸟/微信副标题、取件地点）漏识
-            float c = 1.08f;
-            float t = (1f - c) * 127.5f;
-            ColorMatrix cm = new ColorMatrix(new float[] {
-                c, 0f, 0f, 0f, t,
-                0f, c, 0f, 0f, t,
-                0f, 0f, c, 0f, t,
-                0f, 0f, 0f, 1f, 0f
-            });
-            paint.setColorFilter(new ColorMatrixColorFilter(cm));
         }
+        // 亮色截图保持原始抗锯齿像素，不再叠加对比度滤镜以免放大 JPEG 压缩噪点与蓝链下划线干扰
         canvas.drawBitmap(slice, OCR_BORDER_PADDING, OCR_BORDER_PADDING, paint);
         return output;
     }
@@ -781,6 +781,11 @@ public class OcrPlugin extends Plugin {
         int minW = Math.min(a.width(), b.width());
         if (hOverlap < minW * 0.35f) {
             return false;
+        }
+
+        // 若两个框在空间上高度重合（同一物理行在不同切片中重复识别），即使有 1~2 字识别差异也视为重复行
+        if (vOverlap >= minH * 0.6f && hOverlap >= minW * 0.6f) {
+            return true;
         }
 
         String normA = compactForCompare(a.text);
@@ -1002,14 +1007,12 @@ public class OcrPlugin extends Plugin {
         return Character.isLetterOrDigit(ch) || ch == '-' || ch == '－' || ch == '—';
     }
 
-    private TextRecognizer getOrCreateTextRecognizer() {
+    private PpOcrEngine getOrCreateOcrEngine() {
         synchronized (recognizerLock) {
-            if (textRecognizer == null) {
-                textRecognizer = TextRecognition.getClient(
-                    new ChineseTextRecognizerOptions.Builder().build()
-                );
+            if (ocrEngine == null) {
+                ocrEngine = new PpOcrEngine(getContext());
             }
-            return textRecognizer;
+            return ocrEngine;
         }
     }
 

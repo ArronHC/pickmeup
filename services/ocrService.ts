@@ -10,6 +10,11 @@ import {
   normalizePickupCode,
   SEGMENTED_CODE_SOURCE,
 } from './pickupTextRules';
+import {
+  clusterLinesIntoVisualCards,
+  pickBestScoredSlot,
+  ScoredSlot,
+} from './ocrLayoutEngine';
 
 export interface OcrImageItem {
   id: string;
@@ -77,6 +82,54 @@ export { OcrReader };
 
 const FULLWIDTH_OFFSET = 0xfee0;
 
+/**
+ * 常用繁体中文 → 简体中文对照表（按空白分隔严格两字成对，杜绝奇偶错位导致乱码），
+ * 解决 ML Kit 中文模型在系统细体/蓝链下划线字体上输出繁体字导致展示杂乱或规则漏匹配的问题。
+ */
+const TRADITIONAL_TO_SIMPLIFIED_TOKENS = [
+  '憑凭 驛驿 遞递 區区 發发 學学 連连 達达 韻韵 豐丰 鳥鸟 櫃柜 碼码 號号 門门 東东 開开 營营 點点 樓楼',
+  '棟栋 層层 實实 詳详 導导 複复 無无 運运 諮咨 詢询 謝谢 聯联 繫系 簽签 訂订 單单 確确 認认 費费 處处',
+  '個个 為为 請请 給给 這这 裡里 來来 後后 時时 間间 電电 話话 網网 車车 買买 賣卖 書书 紙纸 機机 衛卫',
+  '體体 頭头 麵面 飯饭 藥药 醫医 館馆 廳厅 橋桥 鎮镇 縣县 長长 陽阳 龍龙 鳳凤 紅红 藍蓝 綠绿 黃黄 銀银',
+  '鐵铁 銅铜 鋼钢 寶宝 貝贝 愛爱 樂乐 歡欢 進进 關关 閉闭 結结 總总 計计 餘余 額额 賬账 戶户 條条 雙双',
+  '對对 錯错 難难 舊旧 遠远 讓让 說说 問问 題题 線线 邊边 側侧 內内 鄰邻 郵邮 順顺 圓圆 極极 貓猫 寵宠',
+  '禮礼 樹树 標标 準准 級级 簡简 產产 貨货 裝装 組组 萬万 廣广 場场 園园 國国 華华 業业 務务 優优 團团',
+  '購购 價价 錢钱 幣币 減减 滿满 贈赠 換换 退退 僅仅 還还 須须 應应 該该 會会 將将 從从 經经 過过 現现',
+  '當当 與与 並并 於于 轉转 傳传 備备 註注 編编 輯辑 刪删 選选 擇择 掃扫 識识 別别 圖图 樣样 檔档 夾夹',
+  '設设 統统 歷历 錄录 檢检 測测 誤误 靜静 離离 隱隐 權权 許许 擊击 頁页 視视 鍵键 盤盘 觸触 滑滑 動动',
+  '顯显 擴扩 縮缩 細细 規规 則则 範范 圍围 莊庄 鄉乡 際际 灣湾 島岛 嶺岭 崗岗 壩坝 護护 賓宾 廈厦 寫写',
+  '創创 軟软 數数 腦脑 攝摄 麥麦 殼壳 貼贴 墊垫 廚厨 潔洁 妝妆 膚肤 飾饰 襪袜 褲裤 壺壶 鍋锅 鉤钩 鎖锁',
+  '鑰钥 燈灯 籠笼 魚鱼 龜龟 糧粮 窩窝 牽牵 繩绳 齡龄 嬰婴 騎骑 釣钓 遊游 藝艺 畫画 筆笔 冊册 膠胶 帶带',
+  '釘钉 針针 鍊链 溫温 馨馨',
+].join(' ');
+
+const TRADITIONAL_TO_SIMPLIFIED_MAP: Map<string, string> = (() => {
+  const map = new Map<string, string>();
+  for (const token of TRADITIONAL_TO_SIMPLIFIED_TOKENS.split(/\s+/)) {
+    const chars = Array.from(token);
+    if (chars.length === 2 && chars[0] !== chars[1]) {
+      map.set(chars[0], chars[1]);
+    }
+  }
+  return map;
+})();
+
+export const convertTraditionalToSimplified = (text: string): string => {
+  if (!text) return '';
+  let changed = false;
+  const out: string[] = [];
+  for (const ch of text) {
+    const mapped = TRADITIONAL_TO_SIMPLIFIED_MAP.get(ch);
+    if (mapped) {
+      out.push(mapped);
+      changed = true;
+    } else {
+      out.push(ch);
+    }
+  }
+  return changed ? out.join('') : text;
+};
+
 /** 典型截图状态栏与按钮噪声行（整行匹配时直接剔除，防止污染地点或触发误判） */
 const UI_NOISE_LINE_PATTERNS: RegExp[] = [
   /^(?:\d{1,2}:\d{2}\s*)?(?:5G|4G|3G|Wi-?Fi|WLAN|VoLTE|HD|\d{1,3}%|\s|[·•|])+$/i,
@@ -123,7 +176,7 @@ const SCREENSHOT_PARCEL_CONTEXT_KEYWORDS = [
 ];
 
 const STATION_HEADER_PATTERN =
-  /(?:拼多多驿站|多多驿站|菜鸟驿站|丰巢快递柜|丰巢|兔喜生活|兔喜|妈妈驿站|驿小哥|京东快递柜|速递易|快递柜|驿站|代收点|服务站|自提柜|自提点|取件点)/;
+  /(?:拼多多驿站|多多驿站|菜鸟驿站|丰巢快递柜|丰巢柜|丰巢|智能柜|快件柜|巢能柜|美能柜|兔喜生活|兔喜|妈妈驿站|驿小哥|京东快递柜|速递易|快递柜|驿站|代收点|服务站|自提柜|自提点|取件点)/;
 
 /** 电商店铺名后缀（不能被误当作取件驿站/门店） */
 const ECOMMERCE_SHOP_PATTERN =
@@ -131,7 +184,9 @@ const ECOMMERCE_SHOP_PATTERN =
 
 /** 精准匹配站点名称短语（不吞噬前后整行噪音、冒号前缀或后续正文） */
 const STATION_PHRASE_REGEX =
-  /([^\s，。；,;、|｜>›»【】\[\]:：]{0,18}(?:拼多多驿站|多多驿站|菜鸟驿站|丰巢快递柜|兔喜生活(?:驿站)?|妈妈驿站|驿小哥|京东快递柜|速递易|快递柜|驿站|服务站|代收点|自提柜|自提点|取件点)(?:[（(][^）)\n]{1,20}[）)])?)/;
+  /([^\s，。；,;、|｜>›»【】\[\]:：]{0,22}(?:拼多多驿站|多多驿站|菜鸟驿站|丰巢快递柜|丰巢柜|智能柜|快件柜|巢能柜|美能柜|兔喜生活(?:驿站)?|妈妈驿站|驿小哥|京东快递柜|速递易|快递柜|驿站|服务站|代收点|自提柜|自提点|取件点)(?:[（(][^）)\n]{1,20}[）)])?)/;
+
+const DOORSTEP_PICKUP_CONTEXT_REGEX = /(?:上门取件|快递员上门|预约上门|寄件地址|退货详情)/;
 
 const BARE_GENERIC_STATION_NAMES = new Set([
   '驿站',
@@ -286,7 +341,7 @@ export const normalizeOcrText = (rawText: string): string => {
     return '';
   }
 
-  let normalized = rawText
+  let normalized = convertTraditionalToSimplified(rawText)
     .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/\r\n?/g, '\n')
     .replace(/[０-９Ａ-Ｚａ-ｚ：（）]/g, (ch) =>
@@ -297,18 +352,25 @@ export const normalizeOcrText = (rawText: string): string => {
   // 去除同一行内相邻中文汉字之间被 OCR 误插入的多余水平空格（保留换行符）
   normalized = normalized.replace(/([\u4e00-\u9fff])[ \t]+(?=[\u4e00-\u9fff])/g, '$1');
 
-  // 修复常见中文关键字与快递品牌 OCR 错字（如「极兔」小字常被误识为「极免」）
+  // 修复常见中文关键字与快递品牌 OCR 错字（如「取件牛码」->「取件码」、「靖凭/靖到」->「请凭/请到」、「免喜/极免」->「兔喜/极兔」、「包裏」->「包裹」、「堤取」->「提取」）
   normalized = normalized
-    .replace(/取件[码碼玛吗马]/g, '取件码')
-    .replace(/取货[码碼玛吗马]/g, '取货码')
-    .replace(/提货[码碼玛吗马]/g, '提货码')
+    .replace(/(取件|取货|提货)(?:密|号|牛|亻|石)?[码碼玛吗马]/g, '$1码')
     .replace(/凭[码碼玛吗马]/g, '凭码')
+    .replace(/靖(?=凭|到|至|在|及时|尽快|注意|保持|联系|前往|出示|领取|取件|提取|耐心|等待)/g, '请')
+    .replace(/包裏/g, '包裹')
+    .replace(/免喜/g, '兔喜')
+    .replace(/堤取/g, '提取')
+    .replace(/堤示/g, '提示')
+    .replace(/详惰/g, '详情')
+    .replace(/退[軟软]/g, '退款')
     .replace(/极免(?=(?:速递|快递|包裹|[\s:：]*JT\d))/gi, '极兔')
-    .replace(/圆適/g, '圆通')
-    .replace(/韵達/g, '韵达')
-    .replace(/顺豐/g, '顺丰')
-    .replace(/菜鳥/g, '菜鸟')
-    .replace(/丰巣/g, '丰巢');
+    .replace(/(?:快递|包裹)的达/g, (m) => m.replace('的达', '韵达'))
+    .replace(/的达(?=快递|速递)/g, '韵达')
+    .replace(/申[逼迪適](?=快递|速递|包裹)/g, '申通')
+    .replace(/中[逼迪適](?=快递|速递|包裹)/g, '中通')
+    .replace(/圆[逼迪適](?=快递|速递|包裹|服务站)/g, '圆通')
+    .replace(/丰巣/g, '丰巢')
+    .replace(/开发区[较棱枝]区/g, '开发区校区');
 
   // 修复短信气泡/长句跨行截断的「到XX\n服务站/驿站/快递柜」（如「到圆通\n服务站领取」）
   normalized = normalized.replace(
@@ -348,23 +410,50 @@ export const normalizeOcrText = (rawText: string): string => {
       }
     );
 
-  // 逐行清理空白与状态栏/按钮噪声
+  // 逐行清理空白、行首边框伪竖线与状态栏/按钮噪声
   const cleanedLines = normalized
     .split('\n')
-    .map((line) => line.trim())
+    .map((line) => line.trim().replace(/^[|｜]\s*(?=[\u4e00-\u9fffA-Za-z0-9【\[『「])/, ''))
     .filter((line) => line.length > 0 && !UI_NOISE_LINE_PATTERNS.some((p) => p.test(line)));
 
-  normalized = cleanedLines.join('\n');
+  // 合并以「【签名】」开头的短信气泡内部被软折行的续行（如「【驿小哥】...可凭\nK-3-2479到店SF自营...开\n发区店提取。」）
+  const unwrappedLines: string[] = [];
+  const smsBoundaryLineRegex =
+    /^(?:【|\[|\d{1,2}月\d{1,2}日|(?:今天|昨天|前天|上午|下午|中午|晚上|半夜|凌晨|傍晚|清晨|早上|星期[一二三四五六日天])(?:\s*\d{1,2}:\d{2}|星期[一二三四五六日天])?|\d{1,2}:\d{2}|短信\/彩信|短信$|\+?\d{2,4}\s+\d{3,4})/;
+  let inSmsBubble = false;
 
-  // 合并「取件码\n1-5-0366」（标签在上）
+  for (const line of cleanedLines) {
+    if (/^【[^】]{1,12}】/.test(line)) {
+      unwrappedLines.push(line);
+      inSmsBubble = !/[。！？~～]$/.test(line);
+      continue;
+    }
+
+    if (inSmsBubble && !smsBoundaryLineRegex.test(line) && unwrappedLines.length > 0) {
+      const prev = unwrappedLines[unwrappedLines.length - 1];
+      const needSpace = /[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(line);
+      unwrappedLines[unwrappedLines.length - 1] = needSpace ? `${prev} ${line}` : `${prev}${line}`;
+      if (/[。！？~～]$/.test(line) || /谢谢$/.test(line)) {
+        inSmsBubble = false;
+      }
+      continue;
+    }
+
+    inSmsBubble = false;
+    unwrappedLines.push(line);
+  }
+
+  normalized = unwrappedLines.join('\n');
+
+  // 合并「取件码\n1-5-0366」或「取件码\n『99361386』」（标签在上，兼容引号/括号包裹）
   normalized = normalized.replace(
-    /(取件码|取货码|提货码|可凭|凭)[：:\s]*\n+\s*([A-Za-z0-9OolI|-]{4,16})/g,
+    /(取件码|取货码|提货码|可凭|凭)[：:\s]*\n+\s*[『「【\["'“‘(（《]?\s*([A-Za-z0-9OolI|-]{4,16})\s*[』」】\]"'”’)）》]?/g,
     (_, label: string, code: string) => `${label}：${fixOcrCodeArtifacts(code)}`
   );
 
   // 合并「1-5-0366\n取件码」（取件码在上、标签在下，菜鸟/丰巢/支付宝卡片高频排版）
   normalized = normalized.replace(
-    /(^|\n)([A-Za-z0-9OolI|]{1,4}(?:-[A-Za-z0-9OolI|]{1,4}){1,4}|[0-9OolI|]{4,8})\s*\n+\s*(?:取件码|取货码|提货码|凭码取件|凭码)(?=\s*(?:\n|$))/g,
+    /(^|\n)[『「【\["'“‘(（《]?\s*([A-Za-z0-9OolI|]{1,4}(?:-[A-Za-z0-9OolI|]{1,4}){1,4}|[0-9OolI|]{4,8})\s*[』」】\]"'”’)）》]?\s*\n+\s*(?:取件码|取货码|提货码|凭码取件|凭码)(?=\s*(?:\n|$))/g,
     (full, prefix: string, rawCode: string) => {
       const fixed = fixOcrCodeArtifacts(rawCode);
       if (!fixed || isNonPickupCodeCandidate(fixed)) {
@@ -374,9 +463,9 @@ export const normalizeOcrText = (rawText: string): string => {
     }
   );
 
-  // 修复强标签后同行取件码里的 O/l/| 混淆
+  // 修复强标签后同行取件码（兼容引号/括号包裹，如「取件码『39315913』」->「取件码：39315913」）里的 O/l/| 混淆
   normalized = normalized.replace(
-    /(取件码|取货码|提货码|可凭)[：:\s]*([A-Za-z0-9OolI|-]{4,16})/g,
+    /(取件码|取货码|提货码|可凭)[：:\s]*[『「【\["'“‘(（《]?\s*([A-Za-z0-9OolI|-]{4,16})\s*[』」】\]"'”’)）》]?/g,
     (_, label: string, code: string) => {
       const fixed = fixOcrCodeArtifacts(code);
       return fixed ? `${label}：${fixed}` : `${label}：${code}`;
@@ -408,7 +497,8 @@ const cleanScreenshotLocation = (raw: string): string => {
     .replace(/^(?:【[^】]{1,12}】|\[[^\]]{1,12}\])\s*/, '')
     .replace(/^(?:到|至|在|前往|去|取件地点[：:\s]*|取件地址[：:\s]*|驿站[：:\s]*)/, '')
     .replace(/^[^A-Za-z0-9\u4e00-\u9fff]+/, '')
-    .replace(/\s*(?:导航去取件|导航|联系驿站|查看详情|详情|去取件|[>›»]+)\s*$/, '')
+    .replace(/\s*(?:导航去取件|导航|联系驿站|查看详情|详情|去取件|[>›»\.…]+)\s*$/g, '')
+    .replace(/\s*(?:导航去取件|导航|联系驿站|查看详情|详情|去取件)\s*$/, '')
     .trim();
 };
 
@@ -428,8 +518,10 @@ const isCleanStationName = (candidate: string): boolean => {
 };
 
 const extractStationPhraseFromLine = (line: string): string | undefined => {
-  if (!STATION_HEADER_PATTERN.test(line)) return undefined;
-  const match = STATION_PHRASE_REGEX.exec(line);
+  // 先剥离行首【短信签名】（如【驿小哥】、【丰巢】），避免把短信签名本身误当作具体取件地点
+  const withoutSig = line.replace(/^(?:【[^】]{1,12}】|\[[^\]]{1,12}\])\s*/, '').trim();
+  if (!withoutSig || !STATION_HEADER_PATTERN.test(withoutSig)) return undefined;
+  const match = STATION_PHRASE_REGEX.exec(withoutSig);
   if (match?.[1]) {
     const cleaned = cleanScreenshotLocation(match[1]);
     if (isCleanStationName(cleaned)) {
@@ -762,6 +854,34 @@ const extractCardCandidatesFromLines = (
     const anchor = anchors[aIdx];
     const prevAnchorLine = aIdx > 0 ? anchors[aIdx - 1].lineIndex : -1;
     const nextAnchorLine = aIdx < anchors.length - 1 ? anchors[aIdx + 1].lineIndex : lines.length;
+    const anchorLineText = lines[anchor.lineIndex] || '';
+
+    // 若当前锚点行本身是一条完整短信气泡（以【签名】开头），直接交给统一高精度短信规则引擎解析
+    if (/^【[^】]{1,12}】/.test(anchorLineText)) {
+      try {
+        const smsInfos = extractInfosFromTextSync(anchorLineText);
+        for (const smsInfo of smsInfos) {
+          const normalizedCode = normalizePickupCode(smsInfo.pickupCode);
+          if (!normalizedCode) continue;
+          const existing = candidateByCode.get(normalizedCode);
+          if (existing) continue;
+          const created: OcrExtractedCandidate = {
+            info: {
+              ...smsInfo,
+              pickupCode: normalizedCode,
+              location: smsInfo.location ? cleanScreenshotLocation(smsInfo.location) : '未知',
+            },
+            confidence: smsInfo.location && smsInfo.location !== '未知' ? 'high' : 'medium',
+            snippet: anchorLineText,
+          };
+          candidateByCode.set(normalizedCode, created);
+          candidates.push(created);
+        }
+        continue;
+      } catch {
+        // 若短信规则未命中，继续走下方通用卡片窗口逻辑
+      }
+    }
 
     // 扫描上一锚点到当前锚点之间是否出现新的驿站标题行（不限于 3 行，支持拼多多/菜鸟顶部驿站分组下挂多张卡片）
     for (let j = prevAnchorLine + 1; j < anchor.lineIndex; j += 1) {
@@ -797,10 +917,15 @@ const extractCardCandidatesFromLines = (
     const localLines = lines.slice(startLine, endLine + 1);
     const snippet = localLines.join('\n');
 
-    const localLocation =
-      extractScreenshotLocation(snippet) || lastStationHeader || globalLocation || '未知';
     const localAddress =
       extractScreenshotAddress(snippet) || lastStationAddress || globalAddress;
+    const rawLocalLocation =
+      extractScreenshotLocation(snippet) || lastStationHeader || globalLocation;
+    const localLocation =
+      rawLocalLocation ||
+      (DOORSTEP_PICKUP_CONTEXT_REGEX.test(snippet) || DOORSTEP_PICKUP_CONTEXT_REGEX.test(fullText)
+        ? '上门取件'
+        : localAddress || '未知');
 
     // 物品备注扫描范围：向上追溯至上一锚点后（最多 10 行），覆盖拼多多/淘宝卡片顶部的商品标题
     let noteScanStart = Math.max(prevAnchorLine + 1, anchor.lineIndex - 10);
@@ -812,22 +937,22 @@ const extractCardCandidatesFromLines = (
     }
     const localNote = extractScreenshotItemNote(lines, noteScanStart, anchor.lineIndex, endLine);
 
-    // 快递品牌按邻近优先级检测：同行 -> 锚点下方行 -> 锚点上方行 -> 站点/全局兜底
-    const anchorLineText = lines[anchor.lineIndex] || '';
+    // 快递品牌按邻近优先级检测：先排除 SF自营 兜底抢占，优先识别全卡明确承运商，再按同行 -> 下方行 -> 上方行回退
     const belowText = lines.slice(anchor.lineIndex + 1, endLine + 1).join('\n');
     const aboveText = lines.slice(startLine, anchor.lineIndex).join('\n');
-    let courier = detectCourierName(anchorLineText);
+    const stripSfFallback = (s: string) => s.replace(/sf\s*自营/gi, '');
+    let courier = detectCourierName(stripSfFallback(anchorLineText));
     if (courier === '未知' && belowText) {
-      courier = detectCourierName(belowText);
+      courier = detectCourierName(stripSfFallback(belowText));
     }
     if (courier === '未知' && aboveText) {
-      courier = detectCourierName(aboveText);
+      courier = detectCourierName(stripSfFallback(aboveText));
     }
     if (courier === '未知') {
-      courier =
-        anchors.length === 1
-          ? globalCourier
-          : detectCourierName('', undefined, localLocation);
+      courier = detectCourierName(snippet, undefined, localLocation);
+    }
+    if (courier === '未知' && anchors.length === 1) {
+      courier = globalCourier;
     }
 
     for (const item of anchor.codes) {
@@ -891,10 +1016,236 @@ const extractCardCandidatesFromLines = (
 };
 
 /**
+ * 使用二维空间卡片聚类 + 槽位打分提取候选包裹（当 OCR 引擎返回带坐标的 OcrLine[] 时优先启用）：
+ * - 每个视觉卡片 / 短信气泡独立打分抽取取件码、地点、地址、快递品牌与商品备注；
+ * - 同一栏上方的驿站分组头（如「拼多多驿站 + B2栋109号」）自动向下继承给同栏取件卡片；
+ * - 不同卡片之间的多包裹按取件码去重并择优回填更完整的地点/地址/备注（兼容左右对比拼图）。
+ */
+const extractCandidatesFromSpatialLayout = (
+  ocrLines: OcrLine[],
+  fullNormalizedText: string
+): OcrExtractedCandidate[] => {
+  const clusters = clusterLinesIntoVisualCards(ocrLines, (raw) =>
+    normalizeOcrText(raw).replace(/\n+/g, ' ').trim()
+  );
+  if (clusters.length === 0) {
+    return [];
+  }
+
+  const prominentSet = buildProminentTextSet(ocrLines);
+  const parcelContext = hasParcelContext(fullNormalizedText);
+  const globalLocation = extractScreenshotLocation(fullNormalizedText);
+  const globalAddress = extractScreenshotAddress(fullNormalizedText);
+  const globalCourier = detectCourierName(fullNormalizedText, undefined, globalLocation);
+
+  const candidates: OcrExtractedCandidate[] = [];
+  const candidateByCode = new Map<string, OcrExtractedCandidate>();
+
+  const columnStationHeader = new Map<number, string>();
+  const columnStationAddress = new Map<number, string>();
+
+  for (const cluster of clusters) {
+    const clusterNormalized = normalizeOcrText(cluster.text);
+    if (!clusterNormalized) continue;
+
+    // 1) 记录同栏驿站分组头与紧邻楼栋地址（例如拼多多/菜鸟顶部驿站卡片）
+    const clusterLines = clusterNormalized.split('\n').filter(Boolean);
+    for (let i = 0; i < clusterLines.length; i += 1) {
+      const phrase = extractStationPhraseFromLine(clusterLines[i]);
+      if (phrase) {
+        columnStationHeader.set(cluster.columnIndex, phrase);
+        if (i + 1 < clusterLines.length && BUILDING_ADDRESS_LINE_REGEX.test(clusterLines[i + 1])) {
+          columnStationAddress.set(cluster.columnIndex, clusterLines[i + 1]);
+        }
+      }
+    }
+
+    // 2) 完整短信气泡直接走统一短信高精度解析，再结合槽位打分补齐地点/地址
+    if (cluster.isSmsBubble) {
+      try {
+        const smsInfos = extractInfosFromTextSync(clusterNormalized);
+        const smsFallbackLoc = extractScreenshotLocation(clusterNormalized);
+        const smsFallbackAddr = extractScreenshotAddress(clusterNormalized);
+        for (const smsInfo of smsInfos) {
+          const normalizedCode = normalizePickupCode(smsInfo.pickupCode);
+          if (!normalizedCode) continue;
+          const locSlot = pickBestScoredSlot<string>([
+            smsInfo.location &&
+            smsInfo.location !== '未知' &&
+            isCleanStationName(cleanScreenshotLocation(smsInfo.location))
+              ? { value: cleanScreenshotLocation(smsInfo.location), score: 95, source: 'sms-rule' }
+              : null,
+            smsFallbackLoc ? { value: smsFallbackLoc, score: 85, source: 'sms-fallback' } : null,
+            smsFallbackAddr ? { value: smsFallbackAddr, score: 50, source: 'sms-address' } : null,
+          ]);
+          const resolvedLocation = locSlot?.value || '未知';
+          const resolvedAddress = smsInfo.address || smsFallbackAddr;
+          const existing = candidateByCode.get(normalizedCode);
+          if (existing) {
+            if (existing.info.location === '未知' && resolvedLocation !== '未知') {
+              existing.info.location = resolvedLocation;
+            }
+            if (!existing.info.address && resolvedAddress) {
+              existing.info.address = resolvedAddress;
+            }
+            continue;
+          }
+          const created: OcrExtractedCandidate = {
+            info: {
+              ...smsInfo,
+              pickupCode: normalizedCode,
+              location: resolvedLocation,
+              ...(resolvedAddress ? { address: resolvedAddress } : {}),
+            },
+            confidence: resolvedLocation !== '未知' ? 'high' : 'medium',
+            snippet: clusterNormalized,
+          };
+          candidateByCode.set(normalizedCode, created);
+          candidates.push(created);
+        }
+        continue;
+      } catch {
+        // 未命中短信模板时继续走通用卡片槽位打分
+      }
+    }
+
+    // 3) 卡片内锚点提取（若单张大卡片内含多个取件码锚点，如拼多多改版后整张驿站大卡，则委托局部行窗口拆分）
+    const anchors = findLineAnchors(clusterLines, prominentSet, parcelContext);
+    if (anchors.length === 0) continue;
+
+    if (anchors.length > 1) {
+      const inheritedStation = columnStationHeader.get(cluster.columnIndex);
+      const inheritedAddr = columnStationAddress.get(cluster.columnIndex);
+      const prefixedLines = [
+        ...(inheritedStation ? [inheritedStation] : []),
+        ...(inheritedAddr ? [inheritedAddr] : []),
+        ...clusterLines,
+      ];
+      const prefixedText = prefixedLines.join('\n');
+      const prefixedAnchors = findLineAnchors(prefixedLines, prominentSet, parcelContext);
+      const subCandidates = extractCardCandidatesFromLines(
+        prefixedLines,
+        prefixedAnchors,
+        prefixedText
+      );
+      for (const sub of subCandidates) {
+        const code = normalizePickupCode(sub.info.pickupCode);
+        if (!code) continue;
+        const existing = candidateByCode.get(code);
+        if (existing) {
+          if (existing.info.location === '未知' && sub.info.location !== '未知') {
+            existing.info.location = sub.info.location;
+          }
+          if (!existing.info.address && sub.info.address) existing.info.address = sub.info.address;
+          if (!existing.info.note && sub.info.note) existing.info.note = sub.info.note;
+          if ((!existing.info.courier || existing.info.courier === '未知') && sub.info.courier && sub.info.courier !== '未知') {
+            existing.info.courier = sub.info.courier;
+          }
+          continue;
+        }
+        candidateByCode.set(code, sub);
+        candidates.push(sub);
+      }
+      continue;
+    }
+
+    // 4) 单锚点视觉卡片：对地点、地址、快递、备注执行特征打分选优
+    const anchor = anchors[0];
+    const anchorLineText = clusterLines[anchor.lineIndex] || '';
+    const cardLoc = extractScreenshotLocation(clusterNormalized);
+    const inheritedLoc = columnStationHeader.get(cluster.columnIndex);
+    const cardAddr = extractScreenshotAddress(clusterNormalized);
+    const inheritedAddr = columnStationAddress.get(cluster.columnIndex);
+
+    const addressSlot = pickBestScoredSlot<string>([
+      cardAddr ? { value: cardAddr, score: 90, source: 'card-address' } : null,
+      inheritedAddr ? { value: inheritedAddr, score: 75, source: 'column-address' } : null,
+      globalAddress ? { value: globalAddress, score: 50, source: 'global-address' } : null,
+    ]);
+    const resolvedAddress = addressSlot?.value;
+
+    const locationSlot = pickBestScoredSlot<string>([
+      cardLoc ? { value: cardLoc, score: 95, source: 'card-location' } : null,
+      inheritedLoc ? { value: inheritedLoc, score: 80, source: 'column-station' } : null,
+      DOORSTEP_PICKUP_CONTEXT_REGEX.test(clusterNormalized) ||
+      DOORSTEP_PICKUP_CONTEXT_REGEX.test(fullNormalizedText)
+        ? { value: '上门取件', score: 65, source: 'doorstep-context' }
+        : null,
+      globalLocation ? { value: globalLocation, score: 60, source: 'global-location' } : null,
+      resolvedAddress ? { value: resolvedAddress, score: 45, source: 'address-fallback' } : null,
+    ]);
+    const resolvedLocation = locationSlot?.value || '未知';
+
+    const stripSfFallback = (s: string) => s.replace(/sf\s*自营/gi, '');
+    const anchorCourier = detectCourierName(stripSfFallback(anchorLineText));
+    const cardCourier = detectCourierName(stripSfFallback(clusterNormalized), undefined, resolvedLocation);
+    const courierSlot: ScoredSlot<string> | undefined = pickBestScoredSlot<string>([
+      anchorCourier !== '未知' ? { value: anchorCourier, score: 95, source: 'anchor-line' } : null,
+      cardCourier !== '未知' ? { value: cardCourier, score: 85, source: 'card-text' } : null,
+      globalCourier !== '未知' ? { value: globalCourier, score: 55, source: 'global-text' } : null,
+    ]);
+    const resolvedCourier = courierSlot?.value || '未知';
+
+    const resolvedNote = extractScreenshotItemNote(
+      clusterLines,
+      0,
+      anchor.lineIndex,
+      clusterLines.length - 1
+    );
+
+    for (const item of anchor.codes) {
+      const normalizedCode = normalizePickupCode(item.code);
+      if (!normalizedCode) continue;
+      const hasRichContext = resolvedLocation !== '未知' || resolvedCourier !== '未知';
+      const confidence: 'high' | 'medium' | 'low' =
+        item.source === 'explicit'
+          ? hasRichContext
+            ? 'high'
+            : 'medium'
+          : item.source === 'segmented' && hasRichContext
+            ? 'high'
+            : 'medium';
+
+      const existing = candidateByCode.get(normalizedCode);
+      if (existing) {
+        if (existing.info.location === '未知' && resolvedLocation !== '未知') {
+          existing.info.location = resolvedLocation;
+        }
+        if (!existing.info.address && resolvedAddress) existing.info.address = resolvedAddress;
+        if (!existing.info.note && resolvedNote) existing.info.note = resolvedNote;
+        if ((!existing.info.courier || existing.info.courier === '未知') && resolvedCourier !== '未知') {
+          existing.info.courier = resolvedCourier;
+        }
+        if (existing.confidence !== 'high' && confidence === 'high') {
+          existing.confidence = 'high';
+        }
+        continue;
+      }
+
+      const created: OcrExtractedCandidate = {
+        info: {
+          pickupCode: normalizedCode,
+          location: resolvedLocation,
+          courier: resolvedCourier,
+          ...(resolvedAddress ? { address: resolvedAddress } : {}),
+          ...(resolvedNote ? { note: resolvedNote } : {}),
+        },
+        confidence,
+        snippet: clusterNormalized,
+      };
+      candidateByCode.set(normalizedCode, created);
+      candidates.push(created);
+    }
+  }
+
+  return candidates;
+};
+
+/**
  * 从结构化 OCR 识别结果或原始文本提取候选包裹列表：
  * 1. 先执行截图专用纠错与规范化；
- * 2. 若识别到跨多行/多卡片的多个取件码，优先按卡片局部上下文分别提取快递与地点（避免多包裹张冠李戴）；
- * 3. 单包裹或短信类截图优先走统一短信规则引擎（高精度模板），失败时自动回退到截图卡片宽松提取。
+ * 2. 若包含 OCR 二维行坐标（OcrLine[]），优先使用「二维空间卡片聚类 + 槽位打分引擎」按视觉卡片独立提取；
+ * 3. 纯文本输入或多行回退时，结合高精度模板引擎与局部卡片窗口兜底。
  */
 export const extractPackagesFromOcrResult = (
   input: OcrRecognizeResult | string
@@ -905,6 +1256,18 @@ export const extractPackagesFromOcrResult = (
 
   if (!normalizedText) {
     throw new Error('图片中未识别到文字');
+  }
+
+  // 有结构化坐标时，优先走二维空间卡片聚类 + 槽位打分引擎
+  if (ocrLines && ocrLines.length >= 2) {
+    const spatialCandidates = extractCandidatesFromSpatialLayout(ocrLines, normalizedText);
+    if (spatialCandidates.length > 0) {
+      return {
+        normalizedText,
+        infos: spatialCandidates.map((c) => c.info),
+        candidates: spatialCandidates,
+      };
+    }
   }
 
   const lines = normalizedText.split('\n').filter(Boolean);
@@ -934,10 +1297,13 @@ export const extractPackagesFromOcrResult = (
     const enrichedInfos = infos.map((info) => {
       const hasValidLoc =
         info.location && info.location !== '未知' && isCleanStationName(cleanScreenshotLocation(info.location));
+      const resolvedAddress = info.address || fallbackAddr;
       const resolvedLocation = hasValidLoc
         ? cleanScreenshotLocation(info.location)
-        : fallbackLoc || '未知';
-      const resolvedAddress = info.address || fallbackAddr;
+        : fallbackLoc ||
+          (DOORSTEP_PICKUP_CONTEXT_REGEX.test(normalizedText)
+            ? '上门取件'
+            : resolvedAddress || '未知');
       const resolvedNote = info.note || fallbackNote;
       return {
         ...info,

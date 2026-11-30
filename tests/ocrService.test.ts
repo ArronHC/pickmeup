@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   normalizeOcrText,
+  convertTraditionalToSimplified,
   fixOcrCodeArtifacts,
   isNonPickupCodeCandidate,
   extractPackagesFromOcrText,
@@ -226,5 +227,200 @@ describe('ocrService', () => {
     expect(infos).toHaveLength(1);
     expect(infos[0].pickupCode).toBe('952710');
     expect(infos[0].note).toBe('无线蓝牙降噪耳机');
+  });
+
+  it('将 ML Kit 误输出的常见繁体字统一转换为简体中文', () => {
+    const trad = '【驛小哥】您的快遞韻達，已到大連理工大學(開發區校區)，可憑K-3-2479到店SF自營提取。';
+    const simp = convertTraditionalToSimplified(trad);
+    expect(simp).toBe('【驿小哥】您的快递韵达，已到大连理工大学(开发区校区)，可凭K-3-2479到店SF自营提取。');
+  });
+
+  it('真实案例 3：多条驿小哥短信截屏（含 K 字母前缀码、繁体字、跨行地点与 SF自营不覆盖中通/申通）', () => {
+    const yixiaogeMultiSms = [
+      '短信/彩信',
+      '10月21日星期三',
+      '【驛小哥】您好，您的中通快遞4306',
+      '已到大連理工大學(開發區校區)，可憑',
+      '11-4306到店SF自營大連理工大學開',
+      '發區店提取。',
+      '下午2:49 2',
+      '11月4日星期三',
+      '【驿小哥】您的快递的达，已到大连理',
+      '工大学(开发区校区)，凭10-1-2334免',
+      '费取，如有疑问可到店咨询，谢谢',
+      '下午1:12 2',
+      '11月26日星期四',
+      '【驿小哥】您好，您的申通快递2479',
+      '已到大连理工大学(开发区校区)，可凭',
+      'K-3-2479到店SF自营大连理工大学开',
+      '发区店提取。',
+      '中午11:30 2',
+    ].join('\n');
+
+    const { infos, normalizedText } = extractPackagesFromOcrText(yixiaogeMultiSms);
+    expect(normalizedText).not.toMatch(/[驛遞連學開發區營憑]/);
+    expect(infos).toHaveLength(3);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '11-4306',
+      courier: '中通',
+      location: 'SF自营大连理工大学开发区店',
+    });
+    expect(infos[1]).toMatchObject({
+      pickupCode: '10-1-2334',
+      courier: '韵达',
+      location: '大连理工大学(开发区校区)',
+    });
+    expect(infos[2]).toMatchObject({
+      pickupCode: 'K-3-2479',
+      courier: '申通',
+      location: 'SF自营大连理工大学开发区店',
+    });
+  });
+
+  it('繁简对照表不误伤常见简体汉字（防止奇偶错位乱码）', () => {
+    const sample = '玩具一键自洁保障一体同护猫抓板快递柜取件码';
+    expect(convertTraditionalToSimplified(sample)).toBe(sample);
+  });
+
+  it('真实案例 4：兔喜生活中通短信（免喜/靖到错字、无驿站后缀地点「化大美食广场中通」）', () => {
+    const dl1Ocr = [
+      '11:05',
+      '1065571007553480',
+      '短信',
+      '今天 10:48',
+      '【免喜生活】中通快递',
+      '75700101488363靖到化大美食广场',
+      '中通凭 10-1-1061领取营业时间早9',
+      '点半到晚6点17696666416',
+    ].join('\n');
+
+    const { infos } = extractPackagesFromOcrText(dl1Ocr);
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '10-1-1061',
+      courier: '中通',
+      location: '化大美食广场中通',
+    });
+  });
+
+  it('真实案例 5：丰巢双条短信（『』引号包裹纯数字码、取件牛码错字、丰巢/智能柜后缀与 EMS 识别）', () => {
+    const dl2Ocr = [
+      '短信/彩信',
+      '4月22日星期三',
+      '【丰巢】请凭取件码『39315913』',
+      '至奥林匹克小区大门口丰智美能柜取',
+      'EMS的包裏。非常时期建议使用扫',
+      '码取件,减少接触更安全~',
+      '下午4:18 0',
+      '|今天星期日',
+      '【丰巢】您的包裹即将超过12',
+      '小时免费保管期,超时后0.5元/',
+      '12小时,3元封顶,靖凭取件牛码',
+      '『99361386』 至奥林匹克小区大门',
+      '口丰智巢能柜及时取出哦~',
+      '半夜12:25 0',
+    ].join('\n');
+
+    const { infos } = extractPackagesFromOcrText(dl2Ocr);
+    expect(infos).toHaveLength(2);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '39315913',
+      courier: '邮政',
+      location: '奥林匹克小区大门口丰智美能柜',
+    });
+    expect(infos[1]).toMatchObject({
+      pickupCode: '99361386',
+      courier: '丰巢',
+      location: '奥林匹克小区大门口丰智巢能柜',
+    });
+  });
+
+  it('真实案例 6：丰巢韵达短信（跨行取件码与「至…丰巢柜取韵达快递包裹」）', () => {
+    const dl3Ocr = [
+      '短信/彩信',
+      '9月24日星期四',
+      '【丰巢】凭取件码',
+      '23727788至旭辉御府6',
+      '号楼旁丰巢柜取韵达快',
+      '递包裏。有疑问联系快',
+      '递员15605735959',
+      '下午1:23 B',
+    ].join('\n');
+
+    const { infos } = extractPackagesFromOcrText(dl3Ocr);
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '23727788',
+      courier: '韵达',
+      location: '旭辉御府6号楼旁丰巢柜',
+    });
+  });
+
+  it('真实案例 7：退货上门取件截图（4位纯数字码、跨行寄件地址与左竖线清洗、拒收邮政不覆盖京东）', () => {
+    const dl4Ocr = [
+      '退货详惰',
+      '等待快递员上门取件',
+      '已分配京东快递快递为你提供服务,请等待快',
+      '递员上门取件,快递员揽件成功后预计可板速',
+      '退軟',
+      '4月8日(明天)10:00-11:00 京东快递上门',
+      '取件,靖在快递员上门后出示',
+      '取件码7924',
+      '我的寄件地址:王伟 15936255818 河南省郑',
+      '|州市中原区沟赵乡绿梅街南侧枣陈阳光城',
+      '商家退货说明:亲亲已经同意了您的退换货申',
+      '哦)拒收邮政以及一切到付件拒收邮政',
+    ].join('\n');
+
+    const { infos } = extractPackagesFromOcrText(dl4Ocr);
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '7924',
+      courier: '京东',
+      location: '上门取件',
+      address: '河南省郑州市中原区沟赵乡绿梅街南侧枣陈阳光城',
+    });
+  });
+
+  it('二维空间卡片聚类 + 槽位打分：不同间隙的卡片与双栏截图互不串行', () => {
+    const lines = [
+      // 卡片 1（左侧栏上方）
+      { text: '东门菜鸟驿站', left: 30, top: 80, right: 260, bottom: 112, height: 32 },
+      { text: '取件码 8-2-1044', left: 30, top: 122, right: 300, bottom: 164, height: 42 },
+      { text: '顺丰速运 SF1002003004', left: 30, top: 174, right: 340, bottom: 204, height: 30 },
+      // 明显垂直间隙 -> 卡片 2（无显式“取件码”字样，靠段式码 + 独立地点打分）
+      { text: '南门丰巢柜', left: 30, top: 360, right: 220, bottom: 392, height: 32 },
+      { text: '918273', left: 30, top: 404, right: 210, bottom: 468, height: 64 },
+      { text: '中通快递', left: 30, top: 478, right: 180, bottom: 508, height: 30 },
+      // 双栏换栏（top 回跳）-> 右栏卡片 3
+      { text: '北门兔喜生活驿站', left: 560, top: 90, right: 860, bottom: 122, height: 32 },
+      { text: 'A-12-088', left: 560, top: 136, right: 780, bottom: 184, height: 48 },
+      { text: '韵达快递', left: 560, top: 194, right: 720, bottom: 224, height: 30 },
+    ];
+
+    const { infos } = extractPackagesFromOcrResult({
+      text: lines.map((l) => l.text).join('\n'),
+      blockCount: lines.length,
+      imageWidth: 1080,
+      imageHeight: 1920,
+      lines,
+    });
+
+    expect(infos).toHaveLength(3);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '8-2-1044',
+      courier: '顺丰',
+      location: '东门菜鸟驿站',
+    });
+    expect(infos[1]).toMatchObject({
+      pickupCode: '918273',
+      courier: '中通',
+      location: '南门丰巢柜',
+    });
+    expect(infos[2]).toMatchObject({
+      pickupCode: 'A-12-088',
+      courier: '韵达',
+      location: '北门兔喜生活驿站',
+    });
   });
 });

@@ -1,4 +1,8 @@
-import { SEGMENTED_CODE_SOURCE, SIMPLE_CODE_SOURCE } from './pickupTextRules';
+import {
+  CODE_LABEL_SEP_SOURCE,
+  SEGMENTED_CODE_SOURCE,
+  SIMPLE_CODE_SOURCE,
+} from './pickupTextRules';
 
 export interface BodyPatternRule {
   pattern: RegExp;
@@ -14,12 +18,13 @@ export interface CourierTemplate {
 }
 
 const CODE_GROUP = `(${SEGMENTED_CODE_SOURCE}|${SIMPLE_CODE_SOURCE})`;
-const LOCATION_SUFFIX = String.raw`(?:驿站|快递柜|代收点|服务站|自提柜|门店|站点|取件点)`;
+const LOCATION_SUFFIX = String.raw`(?:驿站|快递柜|自提柜|丰巢柜|智能柜|快件柜|巢能柜|美能柜|代收点|服务站|服务点|自提点|取件点|取货点|门店|站点|柜)`;
+const LOCKER_SUFFIX = String.raw`(?:快递柜|自提柜|丰巢柜|智能柜|快件柜|巢能柜|美能柜|柜)`;
 
 const createStandardCourierBodyPatterns = (): BodyPatternRule[] => [
   {
     pattern: new RegExp(
-      String.raw`(?:已存入|已放入|已到达|已到)\s*([^，。；,;\n]{2,40}${LOCATION_SUFFIX})[^]*?(?:取件码|取货码|提货码|可凭|凭)[：:\s]*${CODE_GROUP}`,
+      String.raw`(?:已存入|已放入|已到达|已到)\s*([^，。；,;\n]{2,40}${LOCATION_SUFFIX})[^]*?(?:取件码|取货码|提货码|可凭|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}`,
       'i'
     ),
     groups: { pickupCode: 2, location: 1 },
@@ -27,14 +32,25 @@ const createStandardCourierBodyPatterns = (): BodyPatternRule[] => [
   },
   {
     pattern: new RegExp(
-      String.raw`(?:取件码|取货码|提货码|可凭|凭)[：:\s]*${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}${LOCATION_SUFFIX})`,
+      String.raw`(?:取件码|取货码|提货码|可凭|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}[^]*?(?:到|至|前往)\s*([^，。；,;\n取]{2,40}${LOCATION_SUFFIX})`,
       'i'
     ),
     groups: { pickupCode: 1, location: 2 },
     explicitCode: true,
   },
   {
-    pattern: new RegExp(String.raw`(?:取件码|取货码|提货码|可凭|凭)[：:\s]*${CODE_GROUP}`, 'i'),
+    pattern: new RegExp(
+      String.raw`(?:取件码|取货码|提货码|可凭|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}${LOCATION_SUFFIX})`,
+      'i'
+    ),
+    groups: { pickupCode: 1, location: 2 },
+    explicitCode: true,
+  },
+  {
+    pattern: new RegExp(
+      String.raw`(?:取件码|取货码|提货码|可凭|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}`,
+      'i'
+    ),
     groups: { pickupCode: 1 },
     explicitCode: true,
   },
@@ -57,7 +73,7 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
     bodyPatterns: [
       {
         pattern: new RegExp(
-          String.raw`可凭\s*(${SEGMENTED_CODE_SOURCE})\s*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)`,
+          String.raw`可凭${CODE_LABEL_SEP_SOURCE}(${SEGMENTED_CODE_SOURCE})[』」】\]"'”’)）》\s]*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)`,
           'i'
         ),
         groups: { pickupCode: 1, location: 2 },
@@ -65,7 +81,7 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
       },
       {
         pattern: new RegExp(
-          String.raw`可凭\s*(${SIMPLE_CODE_SOURCE})\s*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)`,
+          String.raw`可凭${CODE_LABEL_SEP_SOURCE}(${SIMPLE_CODE_SOURCE})[』」】\]"'”’)）》\s]*到店\s*([^，。；,;\n]{2,48}?)(?:提取|取件|取货)`,
           'i'
         ),
         groups: { pickupCode: 1, location: 2 },
@@ -73,7 +89,7 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
       },
       {
         pattern: new RegExp(
-          String.raw`已到\s*([^，。；,;\n]{2,40})[，,]?\s*可凭\s*(${SEGMENTED_CODE_SOURCE})`,
+          String.raw`已到\s*([^，。；,;\n]{2,40})[，,]?\s*可凭${CODE_LABEL_SEP_SOURCE}(${SEGMENTED_CODE_SOURCE})`,
           'i'
         ),
         groups: { pickupCode: 2, location: 1 },
@@ -89,7 +105,7 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
     bodyPatterns: [
       {
         pattern: new RegExp(
-          String.raw`(?:取件码|取货码)[：:\s]*${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}(?:快递柜|自提柜))`,
+          String.raw`(?:取件码|取货码)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}[^]*?(?:至|到|前往)\s*([^，。；,;\n取]{2,42}${LOCKER_SUFFIX})`,
           'i'
         ),
         groups: { pickupCode: 1, location: 2 },
@@ -97,14 +113,22 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
       },
       {
         pattern: new RegExp(
-          String.raw`(?:已存入|已放入)\s*([^，。；,;\n]{2,40}(?:快递柜|自提柜))[^]*?(?:取件码|取货码)[：:\s]*${CODE_GROUP}`,
+          String.raw`(?:取件码|取货码)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}${LOCKER_SUFFIX})`,
+          'i'
+        ),
+        groups: { pickupCode: 1, location: 2 },
+        explicitCode: true,
+      },
+      {
+        pattern: new RegExp(
+          String.raw`(?:已存入|已放入)\s*([^，。；,;\n]{2,40}${LOCKER_SUFFIX})[^]*?(?:取件码|取货码)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}`,
           'i'
         ),
         groups: { pickupCode: 2, location: 1 },
         explicitCode: true,
       },
       {
-        pattern: new RegExp(String.raw`(?:取件码|取货码)[：:\s]*${CODE_GROUP}`, 'i'),
+        pattern: new RegExp(String.raw`(?:取件码|取货码)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}`, 'i'),
         groups: { pickupCode: 1 },
         explicitCode: true,
       },
@@ -118,7 +142,7 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
     bodyPatterns: [
       {
         pattern: new RegExp(
-          String.raw`(?:已存入|已放在|已到)\s*([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))[^]*?(?:取件码|取货码|凭)[：:\s]*${CODE_GROUP}`,
+          String.raw`(?:已存入|已放在|已到)\s*([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))[^]*?(?:取件码|取货码|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}`,
           'i'
         ),
         groups: { pickupCode: 2, location: 1 },
@@ -126,14 +150,17 @@ export const COURIER_TEMPLATES: CourierTemplate[] = [
       },
       {
         pattern: new RegExp(
-          String.raw`(?:取件码|取货码|凭)[：:\s]*${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))`,
+          String.raw`(?:取件码|取货码|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}[^]*?([^，。；,;\n]{2,40}(?:驿站|代收点|服务站|取件点))`,
           'i'
         ),
         groups: { pickupCode: 1, location: 2 },
         explicitCode: true,
       },
       {
-        pattern: new RegExp(String.raw`(?:取件码|取货码|凭)[：:\s]*${CODE_GROUP}`, 'i'),
+        pattern: new RegExp(
+          String.raw`(?:取件码|取货码|凭)${CODE_LABEL_SEP_SOURCE}${CODE_GROUP}`,
+          'i'
+        ),
         groups: { pickupCode: 1 },
         explicitCode: true,
       },
