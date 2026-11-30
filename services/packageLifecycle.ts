@@ -99,6 +99,7 @@ export const normalizePackageRecord = (
     pickupCode: normalizePickupCode(raw.pickupCode || ''),
     location,
     address: raw.address,
+    note: raw.note?.trim() || undefined,
     courier: resolvedCourier,
     sender: raw.sender,
     timestamp: raw.timestamp || new Date(now).toISOString(),
@@ -263,6 +264,8 @@ export const mergeIncomingPackages = (
         (existing.location === '未知' || !existing.location) &&
         resolvedLocation !== '未知';
       const shouldUpgradeAddress = !existing.address && Boolean(item.info.address);
+      const incomingNote = item.info.note?.trim() || undefined;
+      const shouldUpgradeNote = !existing.note && Boolean(incomingNote);
       const shouldUpgradeOriginalText =
         (!existing.originalText || existing.originalText === '图片识别导入') &&
         Boolean(item.originalText) &&
@@ -276,6 +279,7 @@ export const mergeIncomingPackages = (
       if (
         shouldUpgradeLocation ||
         shouldUpgradeAddress ||
+        shouldUpgradeNote ||
         shouldUpgradeOriginalText ||
         shouldUpgradeCourier ||
         shouldUpgradeSender
@@ -284,6 +288,7 @@ export const mergeIncomingPackages = (
           ...existing,
           location: shouldUpgradeLocation ? resolvedLocation : existing.location,
           address: shouldUpgradeAddress ? item.info.address : existing.address,
+          note: shouldUpgradeNote ? incomingNote : existing.note,
           originalText: shouldUpgradeOriginalText ? item.originalText : existing.originalText,
           courier: shouldUpgradeCourier ? resolvedCourier : existing.courier,
           sender: shouldUpgradeSender ? item.sender : existing.sender,
@@ -301,6 +306,7 @@ export const mergeIncomingPackages = (
       pickupCode: incomingCode,
       location: resolvedLocation,
       address: item.info.address,
+      note: item.info.note?.trim() || undefined,
       courier: resolvedCourier,
       sender: item.sender,
       timestamp: resolveIncomingTimestamp(item, now),

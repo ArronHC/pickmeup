@@ -36,7 +36,7 @@ const Onboarding: React.FC<OnboardingProps> = ({ onComplete, isDarkMode }) => {
             <div>
               <h3 className="text-base font-semibold mb-1">智能识别</h3>
               <p className="text-sm leading-relaxed text-slate-500 dark:text-slate-400">
-                粘贴短信、读取手机短信或本地 AI 识图提取取件码，识图后自动帮您清理原图。
+                粘贴短信、读取手机短信，或无需相册权限主动导入/分享截图离线识别，核对修改后再入库。
               </p>
             </div>
           </div>

@@ -16,6 +16,7 @@ const EditPackageModal: React.FC<EditPackageModalProps> = ({ pkg, onClose, onSav
   const [pickupCode, setPickupCode] = useState('');
   const [location, setLocation] = useState('');
   const [address, setAddress] = useState('');
+  const [note, setNote] = useState('');
   const [courier, setCourier] = useState('未知');
   const [error, setError] = useState<string | null>(null);
   const [displayPkg, setDisplayPkg] = useState<PackageData | null>(null);
@@ -26,6 +27,7 @@ const EditPackageModal: React.FC<EditPackageModalProps> = ({ pkg, onClose, onSav
       setPickupCode(pkg.pickupCode || '');
       setLocation(pkg.location || '');
       setAddress(pkg.address || '');
+      setNote(pkg.note || '');
       setCourier(pkg.courier || '未知');
       setError(null);
     }
@@ -42,6 +44,7 @@ const EditPackageModal: React.FC<EditPackageModalProps> = ({ pkg, onClose, onSav
       pickupCode: pickupCode.trim(),
       location: location.trim() || '未知',
       address: address.trim() || undefined,
+      note: note.trim() || undefined,
       courier,
     });
     onClose();
@@ -130,6 +133,19 @@ const EditPackageModal: React.FC<EditPackageModalProps> = ({ pkg, onClose, onSav
             value={address}
             onChange={(event) => setAddress(event.target.value)}
             placeholder="补充驿站/快递柜具体位置"
+            className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500"
+          />
+        </div>
+
+        <div>
+          <label className="block text-xs font-semibold text-slate-600 dark:text-slate-300 mb-1">
+            物品备注（可选）
+          </label>
+          <input
+            type="text"
+            value={note}
+            onChange={(event) => setNote(event.target.value)}
+            placeholder="例如：猫抓板、猫毛梳、日用品"
             className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 text-sm text-slate-900 dark:text-white outline-none focus:border-blue-500"
           />
         </div>

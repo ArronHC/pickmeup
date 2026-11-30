@@ -34,6 +34,7 @@ export interface PackageEditPatch {
   pickupCode: string;
   location: string;
   address?: string;
+  note?: string;
   courier?: string;
 }
 
@@ -176,6 +177,7 @@ export function usePackages() {
 
       const resolvedLocation = patch.location.trim() || '未知';
       const resolvedAddress = patch.address?.trim() || undefined;
+      const resolvedNote = patch.note?.trim() || undefined;
       const next = packagesRef.current.map((pkg) => {
         if (pkg.id !== id) return pkg;
         const resolvedCourier = detectCourierName(
@@ -189,6 +191,7 @@ export function usePackages() {
           pickupCode: normalizedCode,
           location: resolvedLocation,
           address: resolvedAddress,
+          note: resolvedNote,
           courier: resolvedCourier,
         };
       });

@@ -5,6 +5,7 @@ export interface PackageData {
   pickupCode: string;
   location: string;
   address?: string;
+  note?: string;
   courier?: string;
   sender?: string;
   timestamp: string; // ISO String
@@ -23,6 +24,7 @@ export interface ExtractedInfo {
   pickupCode: string;
   location: string;
   address?: string;
+  note?: string;
   courier?: string;
   timestamp?: string;
 }

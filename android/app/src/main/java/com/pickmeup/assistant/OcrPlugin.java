@@ -1,29 +1,29 @@
 package com.pickmeup.assistant;
 
-import android.Manifest;
 import android.app.Activity;
-import android.app.PendingIntent;
-import android.app.RecoverableSecurityException;
+import android.content.ClipData;
 import android.content.ContentResolver;
-import android.content.ContentUris;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
+import android.graphics.Color;
+import android.graphics.ColorMatrix;
+import android.graphics.ColorMatrixColorFilter;
+import android.graphics.ImageDecoder;
+import android.graphics.Paint;
+import android.graphics.Rect;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Parcelable;
-import android.provider.DocumentsContract;
-import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.Base64;
-import android.util.Size;
 
 import androidx.activity.result.ActivityResult;
 import androidx.activity.result.ActivityResultLauncher;
-import androidx.activity.result.IntentSenderRequest;
+import androidx.activity.result.PickVisualMediaRequest;
 import androidx.activity.result.contract.ActivityResultContracts;
-import androidx.core.content.ContextCompat;
 
 import com.getcapacitor.JSArray;
 import com.getcapacitor.JSObject;
@@ -32,8 +32,6 @@ import com.getcapacitor.PluginCall;
 import com.getcapacitor.PluginMethod;
 import com.getcapacitor.annotation.ActivityCallback;
 import com.getcapacitor.annotation.CapacitorPlugin;
-import com.getcapacitor.annotation.Permission;
-import com.getcapacitor.annotation.PermissionCallback;
 import com.google.android.gms.tasks.Tasks;
 import com.google.mlkit.vision.common.InputImage;
 import com.google.mlkit.vision.text.Text;
@@ -47,7 +45,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Collections;
+import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -55,72 +54,78 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
-@CapacitorPlugin(
-    name = "OcrReader",
-    permissions = {
-        @Permission(
-            alias = "imagesLegacy",
-            strings = {
-                Manifest.permission.READ_EXTERNAL_STORAGE,
-                Manifest.permission.WRITE_EXTERNAL_STORAGE
-            }
-        ),
-        @Permission(
-            alias = "imagesApi29To32",
-            strings = { Manifest.permission.READ_EXTERNAL_STORAGE }
-        ),
-        @Permission(
-            alias = "imagesApi33",
-            strings = { Manifest.permission.READ_MEDIA_IMAGES }
-        ),
-        @Permission(
-            alias = "imagesApi34",
-            strings = {
-                Manifest.permission.READ_MEDIA_IMAGES,
-                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED
-            }
-        )
-    }
-)
+/**
+ * 隐私优先的本地离线 OCR 插件：
+ * 1. 不申请任何相册/图库全局读取权限，仅通过 Android 系统照片选择器或系统分享接收用户主动导入的图片；
+ * 2. 对导入图片执行方向校正、智能分辨率归一化、暗色模式自适应反相与长截图重叠切片，再通过 ML Kit 中文识别；
+ * 3. 输出按视觉阅读顺序重建的文本以及带坐标/行高的结构化行数据，供前端精准提取并交由用户确认。
+ */
+@CapacitorPlugin(name = "OcrReader")
 public class OcrPlugin extends Plugin {
     private static final String OCR_TEMP_DIR_NAME = "ocr_temp";
-    private static final int THUMBNAIL_SIZE_PX = 240;
-    private static final int THUMBNAIL_QUALITY = 72;
-    private static final int DEFAULT_IMAGE_LIMIT = 48;
-    private static final int MAX_IMAGE_LIMIT = 80;
+    private static final int MAX_PICK_IMAGES = 12;
+    private static final int THUMBNAIL_SIZE_PX = 320;
+    private static final int THUMBNAIL_QUALITY = 76;
+    private static final int PREVIEW_SIZE_PX = 1080;
+    private static final int PREVIEW_QUALITY = 84;
+    private static final int OCR_TARGET_MAX_WIDTH = 1440;
+    private static final int OCR_TARGET_MIN_WIDTH = 960;
+    private static final int OCR_MAX_TOTAL_HEIGHT = 9600;
+    private static final int OCR_TILE_HEIGHT = 1400;
+    private static final int OCR_TILE_OVERLAP = 260;
+    private static final int OCR_TILE_TRIGGER_HEIGHT = 1700;
+    private static final int OCR_BORDER_PADDING = 28;
     private static final long OCR_TIMEOUT_SECONDS = 30L;
     private static final long TEMP_FILE_TTL_MS = 24L * 60L * 60L * 1000L;
 
     private final ExecutorService workerExecutor = Executors.newSingleThreadExecutor();
     private final Object recognizerLock = new Object();
-    private final Object deleteStateLock = new Object();
+    private final Object pickLock = new Object();
     private final Object shareStateLock = new Object();
 
     private TextRecognizer textRecognizer;
-    private ActivityResultLauncher<IntentSenderRequest> deleteSenderLauncher;
+    private ActivityResultLauncher<PickVisualMediaRequest> pickImagesLauncher;
+    private PluginCall pendingPickCall;
+    private int pendingPickLimit = MAX_PICK_IMAGES;
 
-    private PendingDeleteSession pendingDeleteSession;
     private final List<JSObject> pendingShareBatches = new ArrayList<>();
 
-    private static final class PendingDeleteSession {
-        final PluginCall call;
-        final List<String> deletedUris = new ArrayList<>();
-        final List<String> failedUris = new ArrayList<>();
-        final List<Uri> requestedUris = new ArrayList<>();
-        final List<Uri> api29RecoverQueue = new ArrayList<>();
-        Uri currentApi29Uri;
+    private static final class RecognizedLine {
+        final String text;
+        final int left;
+        final int top;
+        final int right;
+        final int bottom;
+        final float confidence;
 
-        PendingDeleteSession(PluginCall call) {
-            this.call = call;
+        RecognizedLine(String text, int left, int top, int right, int bottom, float confidence) {
+            this.text = text;
+            this.left = left;
+            this.top = top;
+            this.right = right;
+            this.bottom = bottom;
+            this.confidence = confidence;
+        }
+
+        int width() {
+            return Math.max(1, right - left);
+        }
+
+        int height() {
+            return Math.max(1, bottom - top);
+        }
+
+        float centerY() {
+            return (top + bottom) * 0.5f;
         }
     }
 
     @Override
     public void load() {
         super.load();
-        deleteSenderLauncher = getActivity().registerForActivityResult(
-            new ActivityResultContracts.StartIntentSenderForResult(),
-            this::handleDeleteSenderResult
+        pickImagesLauncher = getActivity().registerForActivityResult(
+            new ActivityResultContracts.PickMultipleVisualMedia(MAX_PICK_IMAGES),
+            this::handlePhotoPickerResult
         );
         cleanupStaleTempFiles();
     }
@@ -133,53 +138,163 @@ public class OcrPlugin extends Plugin {
                 textRecognizer = null;
             }
         }
+        synchronized (pickLock) {
+            if (pendingPickCall != null) {
+                pendingPickCall.reject("页面已关闭");
+                pendingPickCall = null;
+            }
+        }
         workerExecutor.shutdownNow();
         super.handleOnDestroy();
     }
 
+    /**
+     * 通过系统照片选择器让用户主动挑选 1~N 张图片（无需任何图库权限）。
+     * 若当前设备不支持 Photo Picker，自动回退到系统文档选择器（同样零权限）。
+     */
     @PluginMethod
-    public void checkImagePermission(PluginCall call) {
-        call.resolve(buildPermissionStatus());
-    }
+    public void pickImages(PluginCall call) {
+        int requestedLimit = call.getInt("maxItems", MAX_PICK_IMAGES);
+        int maxItems = Math.max(1, Math.min(MAX_PICK_IMAGES, requestedLimit));
+        boolean preferDocument = Boolean.TRUE.equals(call.getBoolean("useDocumentPicker", false));
 
-    @PluginMethod
-    public void requestImagePermission(PluginCall call) {
-        JSObject status = buildPermissionStatus();
-        if (status.optBoolean("granted", false)) {
-            call.resolve(status);
-            return;
-        }
-        requestPermissionForAlias(getImagePermissionAlias(), call, "imagePermissionCallback");
-    }
-
-    @PermissionCallback
-    private void imagePermissionCallback(PluginCall call) {
-        call.resolve(buildPermissionStatus());
-    }
-
-    @PluginMethod
-    public void listRecentImages(PluginCall call) {
-        JSObject permStatus = buildPermissionStatus();
-        if (!permStatus.optBoolean("granted", false)) {
-            call.reject("Image permission not granted");
+        if (preferDocument) {
+            launchDocumentPicker(call, maxItems);
             return;
         }
 
-        int requestedLimit = call.getInt("limit", DEFAULT_IMAGE_LIMIT);
-        int limit = Math.max(1, Math.min(MAX_IMAGE_LIMIT, requestedLimit));
-        boolean screenshotsOnly = Boolean.TRUE.equals(call.getBoolean("screenshotsOnly", false));
-        final boolean isPartial = permStatus.optBoolean("partial", false);
-
-        workerExecutor.execute(() -> {
-            try {
-                List<JSObject> images = queryMediaStoreImages(limit, screenshotsOnly);
-                JSObject result = new JSObject();
-                result.put("images", new JSArray(images));
-                result.put("partial", isPartial);
-                call.resolve(result);
-            } catch (Exception e) {
-                call.reject("读取相册图片失败: " + e.getMessage());
+        synchronized (pickLock) {
+            if (pendingPickCall != null) {
+                call.reject("当前正在选择图片，请稍候");
+                return;
             }
+            pendingPickCall = call;
+            pendingPickLimit = maxItems;
+        }
+
+        getActivity().runOnUiThread(() -> {
+            try {
+                PickVisualMediaRequest request = new PickVisualMediaRequest.Builder()
+                    .setMediaType(ActivityResultContracts.PickVisualMedia.ImageOnly.INSTANCE)
+                    .build();
+                pickImagesLauncher.launch(request);
+            } catch (Exception ignored) {
+                PluginCall fallbackCall;
+                synchronized (pickLock) {
+                    fallbackCall = pendingPickCall;
+                    pendingPickCall = null;
+                }
+                if (fallbackCall != null) {
+                    launchDocumentPicker(fallbackCall, maxItems);
+                }
+            }
+        });
+    }
+
+    private void launchDocumentPicker(PluginCall call, int maxItems) {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("image/*");
+        intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, maxItems > 1);
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        startActivityForResult(call, intent, "handlePickDocumentImagesResult");
+    }
+
+    private void handlePhotoPickerResult(List<Uri> uris) {
+        PluginCall call;
+        int limit;
+        synchronized (pickLock) {
+            call = pendingPickCall;
+            limit = pendingPickLimit;
+            pendingPickCall = null;
+        }
+        if (call == null) {
+            return;
+        }
+        if (uris == null || uris.isEmpty()) {
+            JSObject cancelled = new JSObject();
+            cancelled.put("cancelled", true);
+            cancelled.put("images", new JSArray());
+            call.resolve(cancelled);
+            return;
+        }
+
+        List<Uri> boundedUris = uris.size() > limit ? new ArrayList<>(uris.subList(0, limit)) : new ArrayList<>(uris);
+        resolvePickedUrisAsync(call, boundedUris, "pick");
+    }
+
+    @ActivityCallback
+    private void handlePickDocumentImagesResult(PluginCall call, ActivityResult result) {
+        if (call == null) {
+            return;
+        }
+        Intent data = result.getData();
+        if (result.getResultCode() != Activity.RESULT_OK || data == null) {
+            JSObject cancelled = new JSObject();
+            cancelled.put("cancelled", true);
+            cancelled.put("images", new JSArray());
+            call.resolve(cancelled);
+            return;
+        }
+
+        List<Uri> pickedUris = new ArrayList<>();
+        ClipData clipData = data.getClipData();
+        if (clipData != null && clipData.getItemCount() > 0) {
+            int count = Math.min(clipData.getItemCount(), MAX_PICK_IMAGES);
+            for (int i = 0; i < count; i++) {
+                Uri uri = clipData.getItemAt(i).getUri();
+                if (uri != null) {
+                    pickedUris.add(uri);
+                }
+            }
+        } else if (data.getData() != null) {
+            pickedUris.add(data.getData());
+        }
+
+        if (pickedUris.isEmpty()) {
+            JSObject cancelled = new JSObject();
+            cancelled.put("cancelled", true);
+            cancelled.put("images", new JSArray());
+            call.resolve(cancelled);
+            return;
+        }
+
+        resolvePickedUrisAsync(call, pickedUris, "doc");
+    }
+
+    private void resolvePickedUrisAsync(PluginCall call, List<Uri> sourceUris, String prefix) {
+        workerExecutor.execute(() -> {
+            List<JSObject> preparedImages = new ArrayList<>();
+            for (int i = 0; i < sourceUris.size(); i++) {
+                JSObject item = prepareImportedImageItem(sourceUris.get(i), prefix, i, false);
+                if (item != null) {
+                    preparedImages.add(item);
+                }
+            }
+            JSObject response = new JSObject();
+            response.put("cancelled", preparedImages.isEmpty());
+            response.put("images", new JSArray(preparedImages));
+            call.resolve(response);
+        });
+    }
+
+    @PluginMethod
+    public void getImagePreview(PluginCall call) {
+        String uriString = call.getString("uri", "");
+        if (uriString == null || uriString.trim().isEmpty()) {
+            call.reject("缺少图片地址");
+            return;
+        }
+        final Uri imageUri = Uri.parse(uriString.trim());
+        workerExecutor.execute(() -> {
+            String preview = createBase64JpegFromUri(imageUri, PREVIEW_SIZE_PX, PREVIEW_QUALITY);
+            if (preview == null || preview.isEmpty()) {
+                call.reject("无法加载原图预览");
+                return;
+            }
+            JSObject result = new JSObject();
+            result.put("dataUrl", preview);
+            call.resolve(result);
         });
     }
 
@@ -193,24 +308,53 @@ public class OcrPlugin extends Plugin {
 
         final Uri imageUri = Uri.parse(uriString.trim());
         workerExecutor.execute(() -> {
+            Bitmap sourceBitmap = null;
             try {
-                InputImage inputImage = InputImage.fromFilePath(getContext(), imageUri);
-                TextRecognizer recognizer = getOrCreateTextRecognizer();
-                Text visionText = Tasks.await(
-                    recognizer.process(inputImage),
-                    OCR_TIMEOUT_SECONDS,
-                    TimeUnit.SECONDS
-                );
+                sourceBitmap = decodeNormalizedBitmapForOcr(imageUri);
+                if (sourceBitmap == null) {
+                    call.reject("无法读取图片内容");
+                    return;
+                }
 
-                String rawText = visionText != null ? visionText.getText() : "";
-                int blockCount = visionText != null ? visionText.getTextBlocks().size() : 0;
+                int imgWidth = sourceBitmap.getWidth();
+                int imgHeight = sourceBitmap.getHeight();
+                TextRecognizer recognizer = getOrCreateTextRecognizer();
+                List<RecognizedLine> rawLines = runEnhancedOcr(sourceBitmap, recognizer);
+                List<RecognizedLine> orderedLines = orderLinesWithColumnAwareness(rawLines, imgWidth, imgHeight);
+
+                StringBuilder textBuilder = new StringBuilder();
+                JSArray linesArray = new JSArray();
+                for (int i = 0; i < orderedLines.size(); i++) {
+                    RecognizedLine line = orderedLines.get(i);
+                    if (i > 0) {
+                        textBuilder.append('\n');
+                    }
+                    textBuilder.append(line.text);
+
+                    JSObject lineObj = new JSObject();
+                    lineObj.put("text", line.text);
+                    lineObj.put("left", line.left);
+                    lineObj.put("top", line.top);
+                    lineObj.put("right", line.right);
+                    lineObj.put("bottom", line.bottom);
+                    lineObj.put("height", line.height());
+                    lineObj.put("confidence", line.confidence);
+                    linesArray.put(lineObj);
+                }
 
                 JSObject result = new JSObject();
-                result.put("text", rawText != null ? rawText : "");
-                result.put("blockCount", blockCount);
+                result.put("text", textBuilder.toString());
+                result.put("blockCount", orderedLines.size());
+                result.put("imageWidth", imgWidth);
+                result.put("imageHeight", imgHeight);
+                result.put("lines", linesArray);
                 call.resolve(result);
             } catch (Exception e) {
                 call.reject("本地 OCR 识别失败: " + (e.getMessage() != null ? e.getMessage() : "未知错误"));
+            } finally {
+                if (sourceBitmap != null && !sourceBitmap.isRecycled()) {
+                    sourceBitmap.recycle();
+                }
             }
         });
     }
@@ -284,7 +428,9 @@ public class OcrPlugin extends Plugin {
         } else {
             ArrayList<Uri> multiple = getParcelableArrayListExtraCompat(intent, Intent.EXTRA_STREAM, Uri.class);
             if (multiple != null) {
-                for (Uri uri : multiple) {
+                int limit = Math.min(multiple.size(), MAX_PICK_IMAGES);
+                for (int i = 0; i < limit; i++) {
+                    Uri uri = multiple.get(i);
                     if (uri != null) {
                         sharedUris.add(uri);
                     }
@@ -299,8 +445,7 @@ public class OcrPlugin extends Plugin {
         workerExecutor.execute(() -> {
             List<JSObject> preparedImages = new ArrayList<>();
             for (int i = 0; i < sharedUris.size(); i++) {
-                Uri sourceUri = sharedUris.get(i);
-                JSObject item = prepareSharedImageItem(sourceUri, i);
+                JSObject item = prepareImportedImageItem(sharedUris.get(i), "share", i, true);
                 if (item != null) {
                     preparedImages.add(item);
                 }
@@ -323,7 +468,7 @@ public class OcrPlugin extends Plugin {
         notifyListeners("shareReceived", payload);
     }
 
-    private JSObject prepareSharedImageItem(Uri sourceUri, int index) {
+    private JSObject prepareImportedImageItem(Uri sourceUri, String prefix, int index, boolean isShared) {
         try {
             File tempDir = getOcrTempDir();
             if (!tempDir.exists() && !tempDir.mkdirs()) {
@@ -332,7 +477,7 @@ public class OcrPlugin extends Plugin {
             String displayName = queryDisplayName(sourceUri);
             File tempFile = new File(
                 tempDir,
-                "share_" + System.currentTimeMillis() + "_" + index + ".jpg"
+                prefix + "_" + System.currentTimeMillis() + "_" + index + ".img"
             );
             copyUriToFile(sourceUri, tempFile);
             if (!tempFile.exists() || tempFile.length() == 0L) {
@@ -341,297 +486,520 @@ public class OcrPlugin extends Plugin {
             }
 
             Uri tempFileUri = Uri.fromFile(tempFile);
-            Uri deletableMediaUri = resolveDeletableMediaStoreUri(sourceUri);
-            String thumbnail = createBase64ThumbnailFromUri(tempFileUri);
+            String thumbnail = createBase64JpegFromUri(tempFileUri, THUMBNAIL_SIZE_PX, THUMBNAIL_QUALITY);
 
             JSObject obj = new JSObject();
-            obj.put("id", "share-" + System.currentTimeMillis() + "-" + index);
+            obj.put("id", prefix + "-" + System.currentTimeMillis() + "-" + index);
             obj.put("uri", tempFileUri.toString());
             obj.put("tempUri", tempFileUri.toString());
-            obj.put("deleteUri", deletableMediaUri != null ? deletableMediaUri.toString() : "");
-            obj.put("canDelete", deletableMediaUri != null);
             obj.put("name", displayName);
             obj.put("dateAdded", System.currentTimeMillis());
             obj.put("thumbnail", thumbnail != null ? thumbnail : "");
-            obj.put("isShared", true);
+            obj.put("isTempFile", true);
+            obj.put("isShared", isShared);
             return obj;
         } catch (Exception e) {
             return null;
         }
     }
 
-    @PluginMethod
-    public void pickSystemImage(PluginCall call) {
-        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType("image/*");
-        intent.addFlags(
-            Intent.FLAG_GRANT_READ_URI_PERMISSION |
-            Intent.FLAG_GRANT_WRITE_URI_PERMISSION |
-            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-        );
-        startActivityForResult(call, intent, "handlePickSystemImageResult");
+    /**
+     * 解码并归一化图像分辨率：
+     * - API 28+ 通过 ImageDecoder 自动处理 EXIF 方向与 HEIF/WebP；
+     * - 过宽图片缩至 1440px，过小裁剪图放大至约 960px，确保字体像素高度处于 ML Kit 最佳识别区间。
+     */
+    private Bitmap decodeNormalizedBitmapForOcr(Uri uri) throws IOException {
+        ContentResolver resolver = getContext().getContentResolver();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            ImageDecoder.Source source = createImageDecoderSource(resolver, uri);
+            return ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
+                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                decoder.setMutableRequired(false);
+                int origW = Math.max(1, info.getSize().getWidth());
+                int origH = Math.max(1, info.getSize().getHeight());
+                int[] target = computeTargetOcrSize(origW, origH);
+                if (target[0] != origW || target[1] != origH) {
+                    decoder.setTargetSize(target[0], target[1]);
+                }
+            });
+        }
+
+        BitmapFactory.Options bounds = new BitmapFactory.Options();
+        bounds.inJustDecodeBounds = true;
+        try (InputStream is = resolver.openInputStream(uri)) {
+            if (is == null) {
+                return null;
+            }
+            BitmapFactory.decodeStream(is, null, bounds);
+        }
+        int origW = Math.max(1, bounds.outWidth);
+        int origH = Math.max(1, bounds.outHeight);
+        int inSampleSize = 1;
+        while ((origW / (inSampleSize * 2)) >= OCR_TARGET_MAX_WIDTH) {
+            inSampleSize *= 2;
+        }
+
+        BitmapFactory.Options decodeOpts = new BitmapFactory.Options();
+        decodeOpts.inSampleSize = inSampleSize;
+        decodeOpts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+        Bitmap decoded;
+        try (InputStream is = resolver.openInputStream(uri)) {
+            if (is == null) {
+                return null;
+            }
+            decoded = BitmapFactory.decodeStream(is, null, decodeOpts);
+        }
+        if (decoded == null) {
+            return null;
+        }
+        int[] target = computeTargetOcrSize(decoded.getWidth(), decoded.getHeight());
+        if (target[0] != decoded.getWidth() || target[1] != decoded.getHeight()) {
+            Bitmap scaled = Bitmap.createScaledBitmap(decoded, target[0], target[1], true);
+            if (scaled != decoded) {
+                decoded.recycle();
+            }
+            return scaled;
+        }
+        return decoded;
     }
 
-    @ActivityCallback
-    private void handlePickSystemImageResult(PluginCall call, ActivityResult result) {
-        if (call == null) {
-            return;
+    private ImageDecoder.Source createImageDecoderSource(ContentResolver resolver, Uri uri) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if ("file".equalsIgnoreCase(uri.getScheme()) && uri.getPath() != null) {
+                return ImageDecoder.createSource(new File(uri.getPath()));
+            }
+            return ImageDecoder.createSource(resolver, uri);
         }
-        Intent data = result.getData();
-        if (result.getResultCode() != Activity.RESULT_OK || data == null || data.getData() == null) {
-            JSObject cancelledResult = new JSObject();
-            cancelledResult.put("cancelled", true);
-            call.resolve(cancelledResult);
-            return;
+        throw new IllegalStateException("ImageDecoder requires API 28+");
+    }
+
+    private static int[] computeTargetOcrSize(int origW, int origH) {
+        int targetW = origW;
+        int targetH = origH;
+
+        if (targetW > OCR_TARGET_MAX_WIDTH) {
+            float ratio = (float) OCR_TARGET_MAX_WIDTH / (float) targetW;
+            targetW = OCR_TARGET_MAX_WIDTH;
+            targetH = Math.max(1, Math.round(targetH * ratio));
+        } else if (targetW < 720) {
+            float scale = Math.min(2.2f, (float) OCR_TARGET_MIN_WIDTH / (float) targetW);
+            targetW = Math.max(1, Math.round(targetW * scale));
+            targetH = Math.max(1, Math.round(targetH * scale));
         }
 
-        Uri selectedUri = data.getData();
+        if (targetH > OCR_MAX_TOTAL_HEIGHT) {
+            float ratio = (float) OCR_MAX_TOTAL_HEIGHT / (float) targetH;
+            targetH = OCR_MAX_TOTAL_HEIGHT;
+            targetW = Math.max(1, Math.round(targetW * ratio));
+        }
+
+        return new int[] { targetW, targetH };
+    }
+
+    /**
+     * 对整图或长截图切片执行增强 OCR：
+     * - 手机整屏/长截图按 1400px 切片（260px 重叠）避免 ML Kit 内部大幅降采样压糊小字；
+     * - 每个切片独立判断是否属于暗黑模式，自动反相并轻度增强对比度，四周补充白边避免贴边漏字。
+     */
+    private List<RecognizedLine> runEnhancedOcr(Bitmap fullBitmap, TextRecognizer recognizer)
+        throws Exception {
+        int width = fullBitmap.getWidth();
+        int height = fullBitmap.getHeight();
+
+        boolean shouldTile = height > OCR_TILE_TRIGGER_HEIGHT && height > Math.round(width * 1.55f);
+        if (!shouldTile) {
+            return recognizeBitmapSlice(fullBitmap, 0, recognizer);
+        }
+
+        List<RecognizedLine> collected = new ArrayList<>();
+        int step = OCR_TILE_HEIGHT - OCR_TILE_OVERLAP;
+        int y = 0;
+        while (y < height) {
+            int sliceH = Math.min(OCR_TILE_HEIGHT, height - y);
+            Bitmap slice = Bitmap.createBitmap(fullBitmap, 0, y, width, sliceH);
+            try {
+                List<RecognizedLine> sliceLines = recognizeBitmapSlice(slice, y, recognizer);
+                mergeDeduplicatedLines(collected, sliceLines);
+            } finally {
+                if (!slice.isRecycled()) {
+                    slice.recycle();
+                }
+            }
+            if (y + sliceH >= height) {
+                break;
+            }
+            y += step;
+        }
+        return collected;
+    }
+
+    private List<RecognizedLine> recognizeBitmapSlice(
+        Bitmap slice,
+        int yOffset,
+        TextRecognizer recognizer
+    ) throws Exception {
+        Bitmap prepared = preprocessSliceForOcr(slice);
         try {
-            int takeFlags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
-            if (takeFlags != 0) {
-                getContext().getContentResolver().takePersistableUriPermission(selectedUri, takeFlags);
+            InputImage inputImage = InputImage.fromBitmap(prepared, 0);
+            Text visionText = Tasks.await(
+                recognizer.process(inputImage),
+                OCR_TIMEOUT_SECONDS,
+                TimeUnit.SECONDS
+            );
+            List<RecognizedLine> lines = new ArrayList<>();
+            if (visionText == null) {
+                return lines;
             }
-        } catch (Exception ignored) {
-            // 部分文档提供方不支持持久化权限，忽略即可
+            for (Text.TextBlock block : visionText.getTextBlocks()) {
+                for (Text.Line line : block.getLines()) {
+                    String text = line.getText() != null ? line.getText().trim() : "";
+                    if (text.isEmpty()) {
+                        continue;
+                    }
+                    Rect box = line.getBoundingBox();
+                    int left = box != null ? Math.max(0, box.left - OCR_BORDER_PADDING) : 0;
+                    int top = box != null ? Math.max(0, box.top - OCR_BORDER_PADDING) + yOffset : yOffset;
+                    int right = box != null ? Math.max(left + 1, box.right - OCR_BORDER_PADDING) : slice.getWidth();
+                    int bottom = box != null ? Math.max(top + 1, box.bottom - OCR_BORDER_PADDING + yOffset) : (yOffset + 24);
+                    float confidence = line.getConfidence();
+                    lines.add(new RecognizedLine(text, left, top, right, bottom, confidence));
+                }
+            }
+            return lines;
+        } finally {
+            if (prepared != null && prepared != slice && !prepared.isRecycled()) {
+                prepared.recycle();
+            }
         }
-
-        workerExecutor.execute(() -> {
-            String displayName = queryDisplayName(selectedUri);
-            String thumbnail = createBase64ThumbnailFromUri(selectedUri);
-            Uri deletableUri = resolveDeletableMediaStoreUri(selectedUri);
-            JSObject response = new JSObject();
-            response.put("cancelled", false);
-            response.put("uri", selectedUri.toString());
-            response.put("deleteUri", deletableUri != null ? deletableUri.toString() : selectedUri.toString());
-            response.put("name", displayName);
-            response.put("isTempFile", false);
-            response.put("thumbnail", thumbnail != null ? thumbnail : "");
-            call.resolve(response);
-        });
     }
 
-    @PluginMethod
-    public void deleteImages(PluginCall call) {
-        JSArray urisArray = call.getArray("uris");
-        if (urisArray == null || urisArray.length() == 0) {
-            JSObject emptyResult = new JSObject();
-            emptyResult.put("deletedCount", 0);
-            emptyResult.put("deletedUris", new JSArray());
-            emptyResult.put("failedUris", new JSArray());
-            emptyResult.put("cancelled", false);
-            call.resolve(emptyResult);
-            return;
+    private static Bitmap preprocessSliceForOcr(Bitmap slice) {
+        boolean isDarkMode = isMostlyDarkBitmap(slice);
+        int outW = slice.getWidth() + OCR_BORDER_PADDING * 2;
+        int outH = slice.getHeight() + OCR_BORDER_PADDING * 2;
+        Bitmap output = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(output);
+        canvas.drawColor(Color.WHITE);
+
+        Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
+        if (isDarkMode) {
+            float c = 1.18f;
+            float offset = 255f * c + (1f - c) * 127.5f;
+            ColorMatrix cm = new ColorMatrix(new float[] {
+                -c,  0f,  0f, 0f, offset,
+                 0f, -c,  0f, 0f, offset,
+                 0f,  0f, -c, 0f, offset,
+                 0f,  0f,  0f, 1f, 0f
+            });
+            paint.setColorFilter(new ColorMatrixColorFilter(cm));
+        } else {
+            // 轻度提升对比度，减少浅灰文字（如菜鸟/微信副标题、取件地点）漏识
+            float c = 1.08f;
+            float t = (1f - c) * 127.5f;
+            ColorMatrix cm = new ColorMatrix(new float[] {
+                c, 0f, 0f, 0f, t,
+                0f, c, 0f, 0f, t,
+                0f, 0f, c, 0f, t,
+                0f, 0f, 0f, 1f, 0f
+            });
+            paint.setColorFilter(new ColorMatrixColorFilter(cm));
         }
+        canvas.drawBitmap(slice, OCR_BORDER_PADDING, OCR_BORDER_PADDING, paint);
+        return output;
+    }
 
-        List<String> uriStrings = new ArrayList<>();
-        for (int i = 0; i < urisArray.length(); i++) {
-            String item = urisArray.optString(i, "");
-            if (item != null && !item.trim().isEmpty()) {
-                uriStrings.add(item.trim());
-            }
+    private static boolean isMostlyDarkBitmap(Bitmap bitmap) {
+        int w = bitmap.getWidth();
+        int h = bitmap.getHeight();
+        if (w <= 0 || h <= 0) {
+            return false;
         }
-
-        if (uriStrings.isEmpty()) {
-            JSObject emptyResult = new JSObject();
-            emptyResult.put("deletedCount", 0);
-            emptyResult.put("deletedUris", new JSArray());
-            emptyResult.put("failedUris", new JSArray());
-            emptyResult.put("cancelled", false);
-            call.resolve(emptyResult);
-            return;
-        }
-
-        synchronized (deleteStateLock) {
-            if (pendingDeleteSession != null) {
-                call.reject("当前已有删除请求正在进行，请稍候");
-                return;
-            }
-        }
-
-        PendingDeleteSession session = new PendingDeleteSession(call);
-        List<Uri> mediaStorePendingUris = new ArrayList<>();
-        ContentResolver resolver = getContext().getContentResolver();
-
-        for (String rawUri : uriStrings) {
-            Uri uri = Uri.parse(rawUri);
-            if ("file".equalsIgnoreCase(uri.getScheme())) {
-                if (deleteOwnedTempFile(uri)) {
-                    session.deletedUris.add(rawUri);
-                } else {
-                    session.failedUris.add(rawUri);
+        int grid = 12;
+        int darkCount = 0;
+        int total = 0;
+        double lumSum = 0;
+        for (int gx = 0; gx < grid; gx++) {
+            int x = Math.min(w - 1, (int) ((gx + 0.5) * w / grid));
+            for (int gy = 0; gy < grid; gy++) {
+                int y = Math.min(h - 1, (int) ((gy + 0.5) * h / grid));
+                int px = bitmap.getPixel(x, y);
+                double lum = 0.299 * Color.red(px) + 0.587 * Color.green(px) + 0.114 * Color.blue(px);
+                lumSum += lum;
+                if (lum < 90.0) {
+                    darkCount += 1;
                 }
+                total += 1;
+            }
+        }
+        if (total == 0) {
+            return false;
+        }
+        double avgLum = lumSum / total;
+        double darkRatio = (double) darkCount / (double) total;
+        return avgLum < 92.0 && darkRatio >= 0.72;
+    }
+
+    private static void mergeDeduplicatedLines(
+        List<RecognizedLine> target,
+        List<RecognizedLine> incoming
+    ) {
+        for (RecognizedLine candidate : incoming) {
+            int duplicateIndex = -1;
+            for (int i = 0; i < target.size(); i++) {
+                if (isDuplicateOverlapLine(target.get(i), candidate)) {
+                    duplicateIndex = i;
+                    break;
+                }
+            }
+            if (duplicateIndex < 0) {
+                target.add(candidate);
+            } else {
+                RecognizedLine existing = target.get(duplicateIndex);
+                // 优先保留文字更完整或置信度更高的那一条
+                boolean candidateBetter =
+                    candidate.text.length() > existing.text.length() ||
+                    (candidate.text.length() == existing.text.length() && candidate.confidence > existing.confidence);
+                if (candidateBetter) {
+                    target.set(duplicateIndex, candidate);
+                }
+            }
+        }
+    }
+
+    private static boolean isDuplicateOverlapLine(RecognizedLine a, RecognizedLine b) {
+        int overlapTop = Math.max(a.top, b.top);
+        int overlapBottom = Math.min(a.bottom, b.bottom);
+        int vOverlap = Math.max(0, overlapBottom - overlapTop);
+        int minH = Math.min(a.height(), b.height());
+        if (vOverlap < minH * 0.5f && Math.abs(a.centerY() - b.centerY()) > minH * 0.45f) {
+            return false;
+        }
+
+        int overlapLeft = Math.max(a.left, b.left);
+        int overlapRight = Math.min(a.right, b.right);
+        int hOverlap = Math.max(0, overlapRight - overlapLeft);
+        int minW = Math.min(a.width(), b.width());
+        if (hOverlap < minW * 0.35f) {
+            return false;
+        }
+
+        String normA = compactForCompare(a.text);
+        String normB = compactForCompare(b.text);
+        if (normA.isEmpty() || normB.isEmpty()) {
+            return true;
+        }
+        return normA.equals(normB) || normA.contains(normB) || normB.contains(normA);
+    }
+
+    private static String compactForCompare(String text) {
+        return text.replaceAll("\\s+", "").toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * 先检测是否存在双栏并排截图（如左右对比图、平板分屏图）：
+     * 若存在清晰的纵向栏沟，则先按左栏从上到下、再按右栏从上到下独立重建行顺序，避免左右两栏文字串行混拼。
+     */
+    private static List<RecognizedLine> orderLinesWithColumnAwareness(
+        List<RecognizedLine> rawLines,
+        int imgWidth,
+        int imgHeight
+    ) {
+        if (rawLines.isEmpty()) {
+            return Collections.emptyList();
+        }
+
+        if (rawLines.size() >= 8 && imgWidth > 480 && imgHeight > 0 && ((float) imgWidth / (float) imgHeight) >= 0.72f) {
+            int bestSplitX = -1;
+            int bestCrossing = Integer.MAX_VALUE;
+            int bestBalance = Integer.MAX_VALUE;
+            int margin = Math.max(8, imgWidth / 80);
+
+            int startX = Math.round(imgWidth * 0.38f);
+            int endX = Math.round(imgWidth * 0.62f);
+            int step = Math.max(8, imgWidth / 48);
+
+            for (int splitX = startX; splitX <= endX; splitX += step) {
+                int leftCount = 0;
+                int rightCount = 0;
+                int crossingCount = 0;
+                for (RecognizedLine line : rawLines) {
+                    if (line.right <= splitX + margin) {
+                        leftCount += 1;
+                    } else if (line.left >= splitX - margin) {
+                        rightCount += 1;
+                    } else {
+                        crossingCount += 1;
+                    }
+                }
+                if (leftCount >= 4 && rightCount >= 4 && crossingCount <= 1) {
+                    int balance = Math.abs(leftCount - rightCount);
+                    if (crossingCount < bestCrossing || (crossingCount == bestCrossing && balance < bestBalance)) {
+                        bestCrossing = crossingCount;
+                        bestBalance = balance;
+                        bestSplitX = splitX;
+                    }
+                }
+            }
+
+            if (bestSplitX > 0) {
+                List<RecognizedLine> leftCol = new ArrayList<>();
+                List<RecognizedLine> rightCol = new ArrayList<>();
+                for (RecognizedLine line : rawLines) {
+                    int centerX = (line.left + line.right) / 2;
+                    if (centerX < bestSplitX) {
+                        leftCol.add(line);
+                    } else {
+                        rightCol.add(line);
+                    }
+                }
+                List<RecognizedLine> combined = new ArrayList<>(rawLines.size());
+                combined.addAll(mergeVisualRowsAndOrder(leftCol, bestSplitX));
+                combined.addAll(mergeVisualRowsAndOrder(rightCol, imgWidth - bestSplitX));
+                return combined;
+            }
+        }
+
+        return mergeVisualRowsAndOrder(rawLines, imgWidth);
+    }
+
+    /**
+     * 按视觉从上到下、从左到右重建行顺序，合并处于同一水平基线且水平间距合理的碎片；
+     * 若同一行左右间距过大（例如左侧驿站名与右侧「导航」按钮或分栏内容），拆分为独立行避免污染提取。
+     */
+    private static List<RecognizedLine> mergeVisualRowsAndOrder(
+        List<RecognizedLine> rawLines,
+        int columnWidth
+    ) {
+        if (rawLines.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<RecognizedLine> sorted = new ArrayList<>(rawLines);
+        sorted.sort(Comparator.comparingInt((RecognizedLine l) -> l.top).thenComparingInt(l -> l.left));
+
+        List<List<RecognizedLine>> rows = new ArrayList<>();
+        for (RecognizedLine line : sorted) {
+            List<RecognizedLine> matchedRow = null;
+            for (int i = rows.size() - 1; i >= 0; i--) {
+                List<RecognizedLine> row = rows.get(i);
+                RecognizedLine anchor = row.get(0);
+                if (line.top > anchor.bottom + Math.max(anchor.height(), line.height())) {
+                    break;
+                }
+                if (isSameVisualRow(anchor, line)) {
+                    matchedRow = row;
+                    break;
+                }
+            }
+            if (matchedRow != null) {
+                matchedRow.add(line);
+            } else {
+                List<RecognizedLine> newRow = new ArrayList<>();
+                newRow.add(line);
+                rows.add(newRow);
+            }
+        }
+
+        rows.sort(Comparator.comparingDouble(row -> {
+            double sum = 0;
+            for (RecognizedLine l : row) {
+                sum += l.centerY();
+            }
+            return sum / row.size();
+        }));
+
+        List<RecognizedLine> merged = new ArrayList<>(rows.size());
+        for (List<RecognizedLine> row : rows) {
+            row.sort(Comparator.comparingInt(l -> l.left));
+            if (row.size() == 1) {
+                merged.add(row.get(0));
                 continue;
             }
 
-            if (DocumentsContract.isDocumentUri(getContext(), uri)) {
-                try {
-                    if (DocumentsContract.deleteDocument(resolver, uri)) {
-                        session.deletedUris.add(rawUri);
-                    } else {
-                        session.failedUris.add(rawUri);
+            List<List<RecognizedLine>> horizontalClusters = new ArrayList<>();
+            List<RecognizedLine> currentCluster = new ArrayList<>();
+            currentCluster.add(row.get(0));
+            horizontalClusters.add(currentCluster);
+
+            for (int i = 1; i < row.size(); i++) {
+                RecognizedLine prev = row.get(i - 1);
+                RecognizedLine seg = row.get(i);
+                int gap = seg.left - prev.right;
+                int avgH = (prev.height() + seg.height()) / 2;
+                int maxJoinGap = Math.max(Math.round(avgH * 3.8f), Math.round(columnWidth * 0.16f));
+                if (gap > maxJoinGap) {
+                    currentCluster = new ArrayList<>();
+                    currentCluster.add(seg);
+                    horizontalClusters.add(currentCluster);
+                } else {
+                    currentCluster.add(seg);
+                }
+            }
+
+            for (List<RecognizedLine> cluster : horizontalClusters) {
+                if (cluster.size() == 1) {
+                    merged.add(cluster.get(0));
+                    continue;
+                }
+                StringBuilder sb = new StringBuilder();
+                int minLeft = Integer.MAX_VALUE;
+                int minTop = Integer.MAX_VALUE;
+                int maxRight = Integer.MIN_VALUE;
+                int maxBottom = Integer.MIN_VALUE;
+                float confSum = 0f;
+                int confCount = 0;
+
+                for (int i = 0; i < cluster.size(); i++) {
+                    RecognizedLine seg = cluster.get(i);
+                    if (i > 0) {
+                        RecognizedLine prev = cluster.get(i - 1);
+                        int gap = seg.left - prev.right;
+                        int avgH = (prev.height() + seg.height()) / 2;
+                        boolean tightAlnumJoin =
+                            gap >= -avgH * 0.2f &&
+                            gap < avgH * 0.35f &&
+                            endsWithCodeChar(prev.text) &&
+                            startsWithCodeChar(seg.text);
+                        if (!tightAlnumJoin) {
+                            sb.append(' ');
+                        }
                     }
-                } catch (Exception e) {
-                    session.failedUris.add(rawUri);
-                }
-                continue;
-            }
-
-            try {
-                int rows = resolver.delete(uri, null, null);
-                if (rows > 0) {
-                    session.deletedUris.add(rawUri);
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isMediaStoreUri(uri)) {
-                    mediaStorePendingUris.add(uri);
-                } else {
-                    session.failedUris.add(rawUri);
-                }
-            } catch (SecurityException securityException) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && isMediaStoreUri(uri)) {
-                    mediaStorePendingUris.add(uri);
-                } else if (
-                    Build.VERSION.SDK_INT == Build.VERSION_CODES.Q &&
-                    securityException instanceof RecoverableSecurityException
-                ) {
-                    session.api29RecoverQueue.add(uri);
-                } else {
-                    session.failedUris.add(rawUri);
-                }
-            } catch (Exception e) {
-                session.failedUris.add(rawUri);
-            }
-        }
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !mediaStorePendingUris.isEmpty()) {
-            try {
-                PendingIntent deleteIntent = MediaStore.createDeleteRequest(resolver, mediaStorePendingUris);
-                synchronized (deleteStateLock) {
-                    session.requestedUris.addAll(mediaStorePendingUris);
-                    pendingDeleteSession = session;
-                }
-                getActivity().runOnUiThread(() ->
-                    deleteSenderLauncher.launch(
-                        new IntentSenderRequest.Builder(deleteIntent.getIntentSender()).build()
-                    )
-                );
-                return;
-            } catch (Exception e) {
-                for (Uri uri : mediaStorePendingUris) {
-                    session.failedUris.add(uri.toString());
-                }
-            }
-        }
-
-        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && !session.api29RecoverQueue.isEmpty()) {
-            synchronized (deleteStateLock) {
-                pendingDeleteSession = session;
-            }
-            launchNextApi29DeleteRequest(session);
-            return;
-        }
-
-        resolveDeleteSession(session, false);
-    }
-
-    private void launchNextApi29DeleteRequest(PendingDeleteSession session) {
-        if (Build.VERSION.SDK_INT != Build.VERSION_CODES.Q) {
-            finishDeleteSession(session, false);
-            return;
-        }
-        ContentResolver resolver = getContext().getContentResolver();
-        while (!session.api29RecoverQueue.isEmpty()) {
-            Uri nextUri = session.api29RecoverQueue.remove(0);
-            try {
-                int rows = resolver.delete(nextUri, null, null);
-                if (rows > 0) {
-                    session.deletedUris.add(nextUri.toString());
-                } else {
-                    session.failedUris.add(nextUri.toString());
-                }
-            } catch (RecoverableSecurityException recoverable) {
-                session.currentApi29Uri = nextUri;
-                PendingIntent actionIntent = recoverable.getUserAction().getActionIntent();
-                getActivity().runOnUiThread(() ->
-                    deleteSenderLauncher.launch(
-                        new IntentSenderRequest.Builder(actionIntent.getIntentSender()).build()
-                    )
-                );
-                return;
-            } catch (Exception e) {
-                session.failedUris.add(nextUri.toString());
-            }
-        }
-        finishDeleteSession(session, false);
-    }
-
-    private void handleDeleteSenderResult(ActivityResult activityResult) {
-        PendingDeleteSession session;
-        synchronized (deleteStateLock) {
-            session = pendingDeleteSession;
-        }
-        if (session == null) {
-            return;
-        }
-
-        boolean approved = activityResult.getResultCode() == Activity.RESULT_OK;
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            for (Uri uri : session.requestedUris) {
-                if (approved) {
-                    session.deletedUris.add(uri.toString());
-                } else {
-                    session.failedUris.add(uri.toString());
-                }
-            }
-            finishDeleteSession(session, !approved);
-            return;
-        }
-
-        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q && session.currentApi29Uri != null) {
-            Uri targetUri = session.currentApi29Uri;
-            session.currentApi29Uri = null;
-            if (approved) {
-                try {
-                    int rows = getContext().getContentResolver().delete(targetUri, null, null);
-                    if (rows > 0) {
-                        session.deletedUris.add(targetUri.toString());
-                    } else {
-                        session.failedUris.add(targetUri.toString());
+                    sb.append(seg.text);
+                    minLeft = Math.min(minLeft, seg.left);
+                    minTop = Math.min(minTop, seg.top);
+                    maxRight = Math.max(maxRight, seg.right);
+                    maxBottom = Math.max(maxBottom, seg.bottom);
+                    if (seg.confidence > 0f) {
+                        confSum += seg.confidence;
+                        confCount += 1;
                     }
-                } catch (Exception e) {
-                    session.failedUris.add(targetUri.toString());
                 }
-            } else {
-                session.failedUris.add(targetUri.toString());
-            }
-
-            if (!session.api29RecoverQueue.isEmpty()) {
-                launchNextApi29DeleteRequest(session);
-            } else {
-                finishDeleteSession(session, !approved && session.deletedUris.isEmpty());
-            }
-            return;
-        }
-
-        finishDeleteSession(session, !approved);
-    }
-
-    private void finishDeleteSession(PendingDeleteSession session, boolean cancelled) {
-        synchronized (deleteStateLock) {
-            if (pendingDeleteSession == session) {
-                pendingDeleteSession = null;
+                float avgConf = confCount > 0 ? (confSum / confCount) : 0f;
+                merged.add(new RecognizedLine(sb.toString().trim(), minLeft, minTop, maxRight, maxBottom, avgConf));
             }
         }
-        resolveDeleteSession(session, cancelled);
+
+        return merged;
     }
 
-    private void resolveDeleteSession(PendingDeleteSession session, boolean cancelled) {
-        JSObject result = new JSObject();
-        result.put("deletedCount", session.deletedUris.size());
-        result.put("deletedUris", new JSArray(session.deletedUris));
-        result.put("failedUris", new JSArray(session.failedUris));
-        result.put("cancelled", cancelled);
-        session.call.resolve(result);
+    private static boolean isSameVisualRow(RecognizedLine a, RecognizedLine b) {
+        int overlapTop = Math.max(a.top, b.top);
+        int overlapBottom = Math.min(a.bottom, b.bottom);
+        int vOverlap = Math.max(0, overlapBottom - overlapTop);
+        int minH = Math.min(a.height(), b.height());
+        int maxH = Math.max(a.height(), b.height());
+        return vOverlap >= minH * 0.55f && Math.abs(a.centerY() - b.centerY()) <= maxH * 0.45f;
+    }
+
+    private static boolean endsWithCodeChar(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char ch = s.charAt(s.length() - 1);
+        return Character.isLetterOrDigit(ch) || ch == '-' || ch == '－' || ch == '—';
+    }
+
+    private static boolean startsWithCodeChar(String s) {
+        if (s == null || s.isEmpty()) return false;
+        char ch = s.charAt(0);
+        return Character.isLetterOrDigit(ch) || ch == '-' || ch == '－' || ch == '—';
     }
 
     private TextRecognizer getOrCreateTextRecognizer() {
@@ -645,169 +1013,16 @@ public class OcrPlugin extends Plugin {
         }
     }
 
-    private JSObject buildPermissionStatus() {
-        boolean granted;
-        boolean partial = false;
-
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            boolean fullGranted = isGranted(Manifest.permission.READ_MEDIA_IMAGES);
-            boolean userSelected = isGranted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED);
-            granted = fullGranted || userSelected;
-            partial = !fullGranted && userSelected;
-        } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU) {
-            granted = isGranted(Manifest.permission.READ_MEDIA_IMAGES);
-        } else if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            granted =
-                isGranted(Manifest.permission.READ_EXTERNAL_STORAGE) &&
-                isGranted(Manifest.permission.WRITE_EXTERNAL_STORAGE);
-        } else {
-            granted = isGranted(Manifest.permission.READ_EXTERNAL_STORAGE);
-        }
-
-        JSObject result = new JSObject();
-        result.put("granted", granted);
-        result.put("partial", partial);
-        return result;
-    }
-
-    private boolean isGranted(String permission) {
-        return ContextCompat.checkSelfPermission(getContext(), permission)
-            == PackageManager.PERMISSION_GRANTED;
-    }
-
-    private String getImagePermissionAlias() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            return "imagesApi34";
-        }
-        if (Build.VERSION.SDK_INT == Build.VERSION_CODES.TIRAMISU) {
-            return "imagesApi33";
-        }
-        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P) {
-            return "imagesLegacy";
-        }
-        return "imagesApi29To32";
-    }
-
-    private List<JSObject> queryMediaStoreImages(int limit, boolean screenshotsOnly) {
-        List<JSObject> items = new ArrayList<>();
-        ContentResolver resolver = getContext().getContentResolver();
-        Uri collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-
-        List<String> projectionList = new ArrayList<>(
-            Arrays.asList(
-                MediaStore.Images.Media._ID,
-                MediaStore.Images.Media.DISPLAY_NAME,
-                MediaStore.Images.Media.DATE_ADDED,
-                MediaStore.Images.Media.BUCKET_DISPLAY_NAME,
-                MediaStore.Images.Media.WIDTH,
-                MediaStore.Images.Media.HEIGHT
-            )
-        );
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            projectionList.add(MediaStore.Images.Media.RELATIVE_PATH);
-        }
-        String[] projection = projectionList.toArray(new String[0]);
-
-        String sortOrder = MediaStore.Images.Media.DATE_ADDED + " DESC";
-        int maxScan = Math.max(limit * 10, 320);
-
-        try (Cursor cursor = resolver.query(collection, projection, null, null, sortOrder)) {
-            if (cursor == null || !cursor.moveToFirst()) {
-                return items;
-            }
-
-            int idCol = cursor.getColumnIndex(MediaStore.Images.Media._ID);
-            int nameCol = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
-            int dateCol = cursor.getColumnIndex(MediaStore.Images.Media.DATE_ADDED);
-            int bucketCol = cursor.getColumnIndex(MediaStore.Images.Media.BUCKET_DISPLAY_NAME);
-            int widthCol = cursor.getColumnIndex(MediaStore.Images.Media.WIDTH);
-            int heightCol = cursor.getColumnIndex(MediaStore.Images.Media.HEIGHT);
-            int relPathCol = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
-                ? cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
-                : -1;
-
-            if (idCol < 0) {
-                return items;
-            }
-
-            int scanned = 0;
-            do {
-                scanned += 1;
-                long id = cursor.getLong(idCol);
-                String name = nameCol >= 0 ? cursor.getString(nameCol) : ("image_" + id);
-                String bucket = bucketCol >= 0 ? cursor.getString(bucketCol) : "";
-                String relPath = relPathCol >= 0 ? cursor.getString(relPathCol) : "";
-                long dateAddedSec = dateCol >= 0 ? cursor.getLong(dateCol) : 0L;
-                int width = widthCol >= 0 ? cursor.getInt(widthCol) : 0;
-                int height = heightCol >= 0 ? cursor.getInt(heightCol) : 0;
-
-                boolean isScreenshot = isLikelyScreenshot(bucket, relPath, name);
-                if (screenshotsOnly && !isScreenshot) {
-                    continue;
-                }
-
-                Uri contentUri = ContentUris.withAppendedId(collection, id);
-                String thumbnail = createBase64ThumbnailFromUri(contentUri);
-                if (thumbnail == null || thumbnail.isEmpty()) {
-                    continue;
-                }
-
-                JSObject obj = new JSObject();
-                obj.put("id", String.valueOf(id));
-                obj.put("uri", contentUri.toString());
-                obj.put("name", name != null ? name : "");
-                obj.put("bucket", bucket != null ? bucket : "");
-                obj.put("isScreenshot", isScreenshot);
-                obj.put("dateAdded", dateAddedSec * 1000L);
-                obj.put("width", width);
-                obj.put("height", height);
-                obj.put("thumbnail", thumbnail);
-                items.add(obj);
-
-                if (items.size() >= limit) {
-                    break;
-                }
-            } while (scanned < maxScan && cursor.moveToNext());
-        }
-
-        return items;
-    }
-
-    private static boolean isLikelyScreenshot(String bucket, String relativePath, String displayName) {
-        String combined = (
-            (bucket != null ? bucket : "") + " " +
-            (relativePath != null ? relativePath : "") + " " +
-            (displayName != null ? displayName : "")
-        ).toLowerCase(Locale.ROOT);
-
-        return combined.contains("screenshot") ||
-            combined.contains("screen_shot") ||
-            combined.contains("截屏") ||
-            combined.contains("截图");
-    }
-
-    private String createBase64ThumbnailFromUri(Uri uri) {
+    private String createBase64JpegFromUri(Uri uri, int maxSizePx, int quality) {
         Bitmap bitmap = null;
         try {
             ContentResolver resolver = getContext().getContentResolver();
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && "content".equalsIgnoreCase(uri.getScheme())) {
-                try {
-                    bitmap = resolver.loadThumbnail(uri, new Size(THUMBNAIL_SIZE_PX, THUMBNAIL_SIZE_PX), null);
-                } catch (Exception ignored) {
-                    // 某些非 MediaStore content URI 不支持 loadThumbnail，回退流式解码
-                }
-            }
-
-            if (bitmap == null) {
-                bitmap = decodeSampledBitmap(resolver, uri, THUMBNAIL_SIZE_PX);
-            }
-
+            bitmap = decodeScaledPreviewBitmap(resolver, uri, maxSizePx);
             if (bitmap == null) {
                 return null;
             }
-
             ByteArrayOutputStream outputStream = new ByteArrayOutputStream();
-            bitmap.compress(Bitmap.CompressFormat.JPEG, THUMBNAIL_QUALITY, outputStream);
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, outputStream);
             String encoded = Base64.encodeToString(outputStream.toByteArray(), Base64.NO_WRAP);
             return "data:image/jpeg;base64," + encoded;
         } catch (Exception e) {
@@ -819,8 +1034,25 @@ public class OcrPlugin extends Plugin {
         }
     }
 
-    private static Bitmap decodeSampledBitmap(ContentResolver resolver, Uri uri, int reqSize)
+    private Bitmap decodeScaledPreviewBitmap(ContentResolver resolver, Uri uri, int maxSidePx)
         throws IOException {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            ImageDecoder.Source source = createImageDecoderSource(resolver, uri);
+            return ImageDecoder.decodeBitmap(source, (decoder, info, src) -> {
+                decoder.setAllocator(ImageDecoder.ALLOCATOR_SOFTWARE);
+                int origW = Math.max(1, info.getSize().getWidth());
+                int origH = Math.max(1, info.getSize().getHeight());
+                int maxDim = Math.max(origW, origH);
+                if (maxDim > maxSidePx) {
+                    float ratio = (float) maxSidePx / (float) maxDim;
+                    decoder.setTargetSize(
+                        Math.max(1, Math.round(origW * ratio)),
+                        Math.max(1, Math.round(origH * ratio))
+                    );
+                }
+            });
+        }
+
         BitmapFactory.Options boundsOptions = new BitmapFactory.Options();
         boundsOptions.inJustDecodeBounds = true;
         try (InputStream is = resolver.openInputStream(uri)) {
@@ -833,7 +1065,7 @@ public class OcrPlugin extends Plugin {
         int inSampleSize = 1;
         int halfHeight = boundsOptions.outHeight / 2;
         int halfWidth = boundsOptions.outWidth / 2;
-        while ((halfHeight / inSampleSize) >= reqSize && (halfWidth / inSampleSize) >= reqSize) {
+        while ((halfHeight / inSampleSize) >= maxSidePx && (halfWidth / inSampleSize) >= maxSidePx) {
             inSampleSize *= 2;
         }
 
@@ -851,14 +1083,14 @@ public class OcrPlugin extends Plugin {
         try (
             Cursor cursor = getContext().getContentResolver().query(
                 uri,
-                new String[] { MediaStore.Images.Media.DISPLAY_NAME },
+                new String[] { OpenableColumns.DISPLAY_NAME },
                 null,
                 null,
                 null
             )
         ) {
             if (cursor != null && cursor.moveToFirst()) {
-                int idx = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME);
+                int idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
                 if (idx >= 0) {
                     String name = cursor.getString(idx);
                     if (name != null && !name.trim().isEmpty()) {
@@ -890,38 +1122,6 @@ public class OcrPlugin extends Plugin {
         }
     }
 
-    private static boolean isMediaStoreUri(Uri uri) {
-        return "content".equalsIgnoreCase(uri.getScheme()) &&
-            MediaStore.AUTHORITY.equalsIgnoreCase(uri.getAuthority());
-    }
-
-    private Uri resolveDeletableMediaStoreUri(Uri uri) {
-        if (uri == null) {
-            return null;
-        }
-        if (isMediaStoreUri(uri)) {
-            return uri;
-        }
-        if (
-            DocumentsContract.isDocumentUri(getContext(), uri) &&
-            "com.android.providers.media.documents".equalsIgnoreCase(uri.getAuthority())
-        ) {
-            try {
-                String docId = DocumentsContract.getDocumentId(uri);
-                if (docId != null && docId.startsWith("image:")) {
-                    long mediaId = Long.parseLong(docId.substring("image:".length()));
-                    return ContentUris.withAppendedId(
-                        MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                        mediaId
-                    );
-                }
-            } catch (Exception ignored) {
-                // 非标准数字媒体 ID，回退不可直接从 MediaStore 删除
-            }
-        }
-        return null;
-    }
-
     private void copyUriToFile(Uri sourceUri, File destFile) throws IOException {
         ContentResolver resolver = getContext().getContentResolver();
         byte[] buffer = new byte[16 * 1024];
@@ -930,7 +1130,7 @@ public class OcrPlugin extends Plugin {
             FileOutputStream output = new FileOutputStream(destFile)
         ) {
             if (input == null) {
-                throw new IOException("无法打开分享图片流");
+                throw new IOException("无法打开图片流");
             }
             int read;
             while ((read = input.read(buffer)) != -1) {

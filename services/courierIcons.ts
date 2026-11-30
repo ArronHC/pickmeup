@@ -32,7 +32,7 @@ export const COURIER_ICON_DEFINITIONS: CourierIconDefinition[] = [
     icon: shunfengIcon,
     badgeClass: 'bg-zinc-900 text-white dark:bg-zinc-800',
     accentColor: '#282A2C',
-    matchers: [/顺丰/i, /sf[-_\s]?express/i],
+    matchers: [/顺丰/i, /sf[-_\s]?express/i, /\bSF\d{10,}\b/i],
   },
   {
     id: 'zhongtong',
@@ -50,7 +50,7 @@ export const COURIER_ICON_DEFINITIONS: CourierIconDefinition[] = [
     icon: yuantongIcon,
     badgeClass: 'bg-purple-50 text-purple-700 dark:bg-purple-950/60 dark:text-purple-300',
     accentColor: '#5B2D90',
-    matchers: [/圆通/i, /\byto\b/i],
+    matchers: [/圆通/i, /\byto\b/i, /\bYT\d{10,}\b/i],
   },
   {
     id: 'yunda',
@@ -68,7 +68,7 @@ export const COURIER_ICON_DEFINITIONS: CourierIconDefinition[] = [
     icon: shentongIcon,
     badgeClass: 'bg-orange-50 text-orange-700 dark:bg-orange-950/60 dark:text-orange-300',
     accentColor: '#EA580C',
-    matchers: [/申通/i, /\bsto\b/i],
+    matchers: [/申通/i, /\bsto\b/i, /\bSTO\d{10,}\b/i],
   },
   {
     id: 'jitu',
@@ -77,7 +77,7 @@ export const COURIER_ICON_DEFINITIONS: CourierIconDefinition[] = [
     icon: jituIcon,
     badgeClass: 'bg-red-50 text-red-700 dark:bg-red-950/60 dark:text-red-300',
     accentColor: '#D71718',
-    matchers: [/极兔/i, /j&t/i, /jtexpress/i],
+    matchers: [/极兔/i, /j&t/i, /jtexpress/i, /\bJT\d{8,}\b/i],
   },
   {
     id: 'jingdong',
@@ -86,7 +86,7 @@ export const COURIER_ICON_DEFINITIONS: CourierIconDefinition[] = [
     icon: jingdongIcon,
     badgeClass: 'bg-rose-50 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300',
     accentColor: '#E1251B',
-    matchers: [/京东/i, /\bjd\b/i],
+    matchers: [/京东/i, /\bjd\b/i, /\bJD[A-Z0-9]{10,}\b/i],
   },
   {
     id: 'youzheng',
@@ -173,6 +173,16 @@ export const COURIER_ICON_DEFINITIONS: CourierIconDefinition[] = [
     accentColor: '#0D9488',
     isStation: true,
     matchers: [/驿小哥/i],
+  },
+  {
+    id: 'pddstation',
+    label: '拼多多驿站',
+    shortLabel: '拼',
+    icon: null,
+    badgeClass: 'bg-red-100 text-red-700 dark:bg-red-950/70 dark:text-red-300',
+    accentColor: '#E02E24',
+    isStation: true,
+    matchers: [/拼多多驿站/i, /多多驿站/i],
   },
 ];
 

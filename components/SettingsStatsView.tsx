@@ -1,9 +1,5 @@
-import React, { useState } from 'react';
+import React from 'react';
 import { StatPackageItem } from '../services/pickupStats';
-import {
-  getOcrAutoDeletePreference,
-  setOcrAutoDeletePreference,
-} from '../services/ocrService';
 import { PickupStatsContent } from './PickupHeatmap';
 
 interface SettingsStatsViewProps {
@@ -27,16 +23,6 @@ const SettingsStatsView: React.FC<SettingsStatsViewProps> = ({
   newVersionTag,
   onOpenUpdateModal,
 }) => {
-  const [autoDeleteOcr, setAutoDeleteOcr] = useState<boolean>(() => getOcrAutoDeletePreference());
-
-  const handleToggleAutoDelete = () => {
-    setAutoDeleteOcr((prev) => {
-      const next = !prev;
-      setOcrAutoDeletePreference(next);
-      return next;
-    });
-  };
-
   return (
     <div className="flex flex-col flex-1">
       <header className="sticky top-0 z-10 px-4 pt-safe-top pb-3 glass-panel">
@@ -51,28 +37,15 @@ const SettingsStatsView: React.FC<SettingsStatsViewProps> = ({
           <div className="px-4 py-3.5 flex items-center justify-between gap-3">
             <div className="min-w-0">
               <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                OCR 识别后自动删除原图
+                图库隐私保护
               </div>
-              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                适用于识图导入及系统分享识别，未提取到取件码时保留原图
+              <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                识图不申请相册读取权限，仅处理主动导入或分享的图片，核对确认后才会入库
               </div>
             </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoDeleteOcr}
-              aria-label="OCR 识别后自动删除原图"
-              onClick={handleToggleAutoDelete}
-              className={`relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ${
-                autoDeleteOcr ? 'bg-blue-600' : 'bg-slate-300 dark:bg-slate-600'
-              }`}
-            >
-              <span
-                className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow transition duration-200 ${
-                  autoDeleteOcr ? 'translate-x-5' : 'translate-x-0'
-                }`}
-              />
-            </button>
+            <span className="px-2.5 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 text-[11px] font-semibold flex-shrink-0">
+              已启用
+            </span>
           </div>
 
           <button

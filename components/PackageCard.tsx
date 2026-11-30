@@ -345,6 +345,27 @@ const PackageCard: React.FC<PackageCardProps> = ({
               </div>
             </div>
 
+            {/* 物品备注（若有） */}
+            {pkg.note && (
+              <div className="mt-2 px-2.5 py-1.5 rounded-xl bg-indigo-50/75 dark:bg-indigo-950/40 border border-indigo-100/80 dark:border-indigo-900/60 flex items-start gap-1.5">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 flex-shrink-0 mt-0.5"
+                >
+                  <path
+                    fillRule="evenodd"
+                    d="M5.5 3A2.5 2.5 0 003 5.5v2.879a2.5 2.5 0 00.732 1.767l6.5 6.5a2.5 2.5 0 003.536 0l2.878-2.878a2.5 2.5 0 000-3.536l-6.5-6.5A2.5 2.5 0 008.38 3H5.5zM6 7a1 1 0 100-2 1 1 0 000 2z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+                <span className="text-xs font-medium text-indigo-800 dark:text-indigo-200 leading-snug line-clamp-2 break-words">
+                  {pkg.note}
+                </span>
+              </div>
+            )}
+
             {/* 底部胶囊操作栏 */}
             {!selectionMode && (
               <div className="mt-2.5 pt-2 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between gap-2">

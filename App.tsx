@@ -7,10 +7,7 @@ import { isVisibleInList } from './services/packageLifecycle';
 import { extractInfosFromTextSync } from './services/extractionService';
 import {
   OcrReader,
-  OcrImageItem,
   SharedBatchPayload,
-  extractPackagesFromOcrText,
-  getOcrAutoDeletePreference,
 } from './services/ocrService';
 import { IncomingPackageInput } from './services/packageLifecycle';
 import { useTheme } from './hooks/useTheme';
@@ -24,17 +21,14 @@ import ConfirmDialog from './components/ConfirmDialog';
 import Onboarding from './components/Onboarding';
 import PackageListToolbar from './components/PackageListToolbar';
 import UpdateModal from './components/UpdateModal';
-import ImportTabView, { ImportSubTab } from './components/ImportTabView';
+import ImportTabView, {
+  ImportSubTab,
+  recognizeImagesIntoEntries,
+} from './components/ImportTabView';
 import SettingsStatsView from './components/SettingsStatsView';
-import BottomSheet from './components/BottomSheet';
+import OcrReviewModal, { OcrReviewSession } from './components/OcrReviewModal';
 
 type MainTab = 'packages' | 'import' | 'settings';
-
-interface ShareReviewState {
-  image: OcrImageItem;
-  text: string;
-  errorMessage: string;
-}
 
 const SEARCH_DEBOUNCE_MS = 180;
 
@@ -107,7 +101,7 @@ const App: React.FC = () => {
   const [copyToastCode, setCopyToastCode] = useState<string | null>(null);
   const [actionToast, setActionToast] = useState<string | null>(null);
   const [shareProcessingText, setShareProcessingText] = useState<string | null>(null);
-  const [shareReview, setShareReview] = useState<ShareReviewState | null>(null);
+  const [ocrReviewSession, setOcrReviewSession] = useState<OcrReviewSession | null>(null);
 
   const [, startTransition] = useTransition();
   const searchDebounceTimerRef = useRef<number | null>(null);
@@ -150,7 +144,38 @@ const App: React.FC = () => {
     setShowOnboarding(false);
   }, []);
 
-  // 系统分享自动 OCR 入库与删图处理
+  const cleanupSessionTempFiles = useCallback((session: OcrReviewSession | null) => {
+    if (!session || !isNativePlatform()) return;
+    const tempUris = session.entries
+      .map((entry) => entry.image.tempUri || (entry.image.isTempFile ? entry.image.uri : ''))
+      .filter((uri): uri is string => Boolean(uri));
+    if (tempUris.length > 0) {
+      void OcrReader.cleanupTempFiles({ uris: tempUris }).catch(() => undefined);
+    }
+  }, []);
+
+  const openOcrReviewSession = useCallback(
+    (nextSession: OcrReviewSession) => {
+      setOcrReviewSession((prev) => {
+        if (prev) {
+          cleanupSessionTempFiles(prev);
+        }
+        return nextSession;
+      });
+    },
+    [cleanupSessionTempFiles]
+  );
+
+  const closeOcrReviewSession = useCallback(() => {
+    setOcrReviewSession((prev) => {
+      if (prev) {
+        cleanupSessionTempFiles(prev);
+      }
+      return null;
+    });
+  }, [cleanupSessionTempFiles]);
+
+  // 系统分享图片：离线识别后进入「用户确认与修改」弹窗，不直接静默入库
   const processSharedBatch = useCallback(
     async (batch: SharedBatchPayload) => {
       if (!batch?.batchId || processedShareIdsRef.current.has(batch.batchId)) {
@@ -193,139 +218,23 @@ const App: React.FC = () => {
         return;
       }
 
-      const tempUrisToClean: string[] = [];
-      let failedReviewCandidate: ShareReviewState | null = null;
-
       try {
-        setShareProcessingText(`正在本地 AI 识别分享的 ${sharedImages.length} 张图片…`);
-
-        const inputsWithSource: Array<{ image: OcrImageItem; input: IncomingPackageInput }> = [];
-        let failedCount = 0;
-
-        for (let i = 0; i < sharedImages.length; i += 1) {
-          const img = sharedImages[i];
-          if (img.tempUri) {
-            tempUrisToClean.push(img.tempUri);
+        setShareProcessingText(`正在本地离线识别分享的 ${sharedImages.length} 张图片…`);
+        const entries = await recognizeImagesIntoEntries(sharedImages, (current, total) => {
+          if (total > 1) {
+            setShareProcessingText(`正在识别分享图片 (${current}/${total})…`);
           }
-          if (sharedImages.length > 1) {
-            setShareProcessingText(`正在识别分享图片 (${i + 1}/${sharedImages.length})…`);
-          }
-
-          let recognizedText = '';
-          try {
-            const res = await OcrReader.recognizeImage({ uri: img.uri });
-            recognizedText = res.text || '';
-            const { normalizedText, infos } = extractPackagesFromOcrText(recognizedText);
-            for (const info of infos) {
-              inputsWithSource.push({
-                image: img,
-                input: {
-                  info,
-                  originalText: normalizedText,
-                  sourceTimestamp: img.dateAdded || Date.now(),
-                  preferSourceTimestamp: Boolean(img.dateAdded),
-                  sender: '分享识图',
-                },
-              });
-            }
-          } catch (err) {
-            failedCount += 1;
-            if (!failedReviewCandidate) {
-              failedReviewCandidate = {
-                image: img,
-                text: recognizedText,
-                errorMessage:
-                  err instanceof Error ? err.message : '未能从分享图片中提取取件码',
-              };
-            }
-          }
-        }
-
-        if (inputsWithSource.length === 0) {
-          if (failedReviewCandidate) {
-            setShareReview(failedReviewCandidate);
-          } else {
-            showNoticeToast('分享图片未识别出取件码');
-          }
-          return;
-        }
-
-        const mergeResult = addPackagesBatch(inputsWithSource.map((entry) => entry.input));
-        const addedIdSet = new Set(mergeResult.addedIds ?? []);
-        const updatedIdSet = new Set(mergeResult.updatedIds ?? []);
-        const affectedCodes = new Set<string>();
-        for (const pkg of mergeResult.next) {
-          if (addedIdSet.has(pkg.id) || updatedIdSet.has(pkg.id)) {
-            affectedCodes.add(normalizePickupCode(pkg.pickupCode));
-          }
-        }
-
-        const matchedMap = new Map<string, OcrImageItem>();
-        for (const entry of inputsWithSource) {
-          if (affectedCodes.has(normalizePickupCode(entry.input.info.pickupCode))) {
-            matchedMap.set(entry.image.uri, entry.image);
-          }
-        }
-        const matchedImages = Array.from(matchedMap.values());
-        const autoDelete = getOcrAutoDeletePreference();
-        const deletableUris = matchedImages
-          .map((img) => img.deleteUri)
-          .filter((uri): uri is string => Boolean(uri));
-        const hasNonMediaShare = matchedImages.some((img) => !img.deleteUri);
-
-        let deletedCount = 0;
-        let deleteCancelled = false;
-        if (autoDelete && deletableUris.length > 0) {
-          try {
-            const delOutcome = await OcrReader.deleteImages({ uris: deletableUris });
-            deletedCount = delOutcome.deletedCount;
-            deleteCancelled = Boolean(delOutcome.cancelled);
-          } catch {
-            // 忽略删图异常，不阻断入库结果提示
-          }
-        }
-
-        setActiveTab('packages');
-        setFilter('active');
-
-        const parts: string[] = [];
-        if (mergeResult.addedCount > 0) {
-          parts.push(`已通过分享导入 ${mergeResult.addedCount} 个包裹`);
-        } else if (mergeResult.updatedCount > 0) {
-          parts.push(`已更新 ${mergeResult.updatedCount} 个包裹`);
-        } else if (mergeResult.skippedCount > 0) {
-          parts.push('分享的取件码已在列表中');
-        }
-
-        if (autoDelete) {
-          if (deletedCount > 0) {
-            parts.push(`已自动删除 ${deletedCount} 张原图`);
-          } else if (deleteCancelled) {
-            parts.push('已取消删图，原图保留');
-          } else if (hasNonMediaShare && (mergeResult.addedCount > 0 || mergeResult.updatedCount > 0)) {
-            parts.push('私有分享图无法自动删原图');
-          }
-        }
-
-        if (failedCount > 0) {
-          parts.push(`${failedCount} 张未识别出取件码`);
-        }
-
-        if (parts.length > 0) {
-          showNoticeToast(parts.join('，'));
-        }
-
-        if (failedReviewCandidate && mergeResult.addedCount === 0 && mergeResult.updatedCount === 0) {
-          setShareReview(failedReviewCandidate);
-        }
+        });
+        openOcrReviewSession({
+          title: '核对分享图片识别结果',
+          senderLabel: '分享识图',
+          entries,
+        });
       } finally {
         setShareProcessingText(null);
-        if (tempUrisToClean.length > 0) {
-          void OcrReader.cleanupTempFiles({ uris: tempUrisToClean }).catch(() => undefined);
-        }
       }
     },
-    [addPackagesBatch, handleCompleteOnboarding, showNoticeToast, showOnboarding]
+    [addPackagesBatch, handleCompleteOnboarding, openOcrReviewSession, showNoticeToast, showOnboarding]
   );
 
   useEffect(() => {
@@ -370,8 +279,8 @@ const App: React.FC = () => {
         setDeleteConfirmId(null);
         return;
       }
-      if (shareReview) {
-        setShareReview(null);
+      if (ocrReviewSession) {
+        closeOcrReviewSession();
         return;
       }
       if (editingPackage) {
@@ -421,7 +330,8 @@ const App: React.FC = () => {
     activeTab,
     batchDeleteConfirmOpen,
     deleteConfirmId,
-    shareReview,
+    ocrReviewSession,
+    closeOcrReviewSession,
     editingPackage,
     isSmsModalOpen,
     isUpdateModalOpen,
@@ -534,6 +444,7 @@ const App: React.FC = () => {
         normalizePickupCode(pkg.pickupCode),
         pkg.location,
         pkg.address || '',
+        pkg.note || '',
         pkg.courier || '',
         pkg.originalText || '',
       ]
@@ -599,38 +510,31 @@ const App: React.FC = () => {
     setBatchDeleteConfirmOpen(false);
   }, [batchDelete, selectedIds]);
 
-  const handleShareReviewImport = async () => {
-    if (!shareReview) return;
-    try {
-      const { normalizedText, infos } = extractPackagesFromOcrText(shareReview.text);
-      const result = addPackagesBatch(
-        infos.map((info) => ({
-          info,
-          originalText: normalizedText,
-          sourceTimestamp: shareReview.image.dateAdded || Date.now(),
-          preferSourceTimestamp: Boolean(shareReview.image.dateAdded),
-          sender: '分享识图',
-        }))
-      );
-      if (result.addedCount > 0 || result.updatedCount > 0) {
-        const deleteUri = shareReview.image.deleteUri;
-        setShareReview(null);
-        if (getOcrAutoDeletePreference() && deleteUri) {
-          const outcome = await OcrReader.deleteImages({ uris: [deleteUri] }).catch(() => null);
-          showNoticeToast(
-            outcome?.deletedCount ? '已导入包裹，并自动删除原图' : '已成功导入包裹'
-          );
-        } else {
-          showNoticeToast('已成功导入包裹');
-        }
-        setActiveTab('packages');
-      } else {
-        showNoticeToast('该取件码已在列表中');
+  const handleConfirmOcrImport = useCallback(
+    (items: IncomingPackageInput[]) => {
+      if (items.length === 0) return;
+      const result = addPackagesBatch(items);
+      closeOcrReviewSession();
+
+      const parts: string[] = [];
+      if (result.addedCount > 0) parts.push(`已导入 ${result.addedCount} 个包裹`);
+      if (result.updatedCount > 0) parts.push(`已更新 ${result.updatedCount} 个包裹`);
+      if (result.skippedCount > 0 && result.addedCount === 0 && result.updatedCount === 0) {
+        parts.push('所选取件码已在列表中（或 3 天内刚删除）');
+      } else if (result.skippedCount > 0) {
+        parts.push(`${result.skippedCount} 个重复已跳过`);
       }
-    } catch (err) {
-      showNoticeToast(err instanceof Error ? err.message : '仍未提取到取件码，可尝试手动填写');
-    }
-  };
+
+      if (parts.length > 0) {
+        showNoticeToast(parts.join('，'));
+      }
+      if (result.addedCount > 0 || result.updatedCount > 0) {
+        setFilter('active');
+        setActiveTab('packages');
+      }
+    },
+    [addPackagesBatch, closeOcrReviewSession, showNoticeToast]
+  );
 
   const hasActiveSearchOrFilter =
     Boolean(searchInput.trim()) ||
@@ -887,6 +791,7 @@ const App: React.FC = () => {
             onClearPrefillText={() => setImportPrefillText('')}
             onImportBatch={addPackagesBatch}
             onOpenSmsImport={() => setIsSmsModalOpen(true)}
+            onOpenOcrReview={openOcrReviewSession}
             onJumpToPackages={() => {
               setFilter('active');
               setActiveTab('packages');
@@ -1055,63 +960,13 @@ const App: React.FC = () => {
           </div>
         </nav>
 
-        {/* 分享图片未提取出取件码时的轻量复核弹层 */}
-        <BottomSheet
-          isOpen={Boolean(shareReview)}
-          onClose={() => setShareReview(null)}
-          maxHeightClass="max-h-[75vh]"
-        >
-          {shareReview && (
-            <div className="px-5 pb-6 space-y-3">
-              <div className="flex items-center justify-between">
-                <h2 className="text-base font-bold text-slate-900 dark:text-white">
-                  分享图片识别结果核对
-                </h2>
-                <button
-                  type="button"
-                  onClick={() => setShareReview(null)}
-                  aria-label="关闭复核弹窗"
-                  className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center"
-                >
-                  ×
-                </button>
-              </div>
-              <p className="text-xs text-rose-600 dark:text-rose-300">{shareReview.errorMessage}</p>
-              <textarea
-                value={shareReview.text}
-                onChange={(e) =>
-                  setShareReview((prev) => (prev ? { ...prev, text: e.target.value } : null))
-                }
-                rows={4}
-                placeholder="OCR 识别到的文本…"
-                className="w-full p-3 text-xs leading-relaxed rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white outline-none focus:border-blue-500"
-              />
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => void handleShareReviewImport()}
-                  disabled={!shareReview.text.trim()}
-                  className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-semibold disabled:opacity-40"
-                >
-                  重新提取并导入
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const text = shareReview.text;
-                    setShareReview(null);
-                    setImportPrefillText(text);
-                    setImportSubTab('manual');
-                    setActiveTab('import');
-                  }}
-                  className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold"
-                >
-                  手动填写
-                </button>
-              </div>
-            </div>
-          )}
-        </BottomSheet>
+        {/* OCR 识图统一「核对修改 → 勾选 → 确认导入」弹窗（涵盖主动导入与系统分享） */}
+        <OcrReviewModal
+          session={ocrReviewSession}
+          existingPickupCodes={existingPickupCodes}
+          onClose={closeOcrReviewSession}
+          onConfirmImport={handleConfirmOcrImport}
+        />
 
         <EditPackageModal
           pkg={editingPackage}
