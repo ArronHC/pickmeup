@@ -21,8 +21,8 @@ android {
         applicationId "com.pickmeup.assistant"
         minSdkVersion rootProject.ext.minSdkVersion
         targetSdkVersion rootProject.ext.targetSdkVersion
-        versionCode 11
-        versionName "1.9.0"
+        versionCode 12
+        versionName "1.9.1"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         ndk {
             // 仅保留 64 位真机架构 (arm64-v8a) 与模拟器调试架构 (x86_64)，剔除 32 位旧库以大幅减小 APK 体积

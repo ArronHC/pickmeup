@@ -216,6 +216,13 @@ function findMatchingDefinition(source: string): CourierIconDefinition | undefin
 const NEGATED_COURIER_PHRASE_REGEX =
   /(?:拒收|不收|不支持|发不了|勿发|别发|不要发)[\u4e00-\u9fffA-Za-z]{0,4}(?:邮政|顺丰|中通|圆通|韵达|申通|极兔|京东|德邦|百世|跨越|ems)/gi;
 
+export function isStationBrandName(courier?: string): boolean {
+  if (!courier || courier === '未知') return false;
+  return STATION_DEFINITIONS.some(
+    (def) => def.label === courier || def.matchers.some((m) => m.test(courier))
+  );
+}
+
 export function detectCourierName(
   text: string,
   preferredCourier?: string,

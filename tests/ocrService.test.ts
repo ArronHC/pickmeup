@@ -423,4 +423,42 @@ describe('ocrService', () => {
       location: '北门兔喜生活驿站',
     });
   });
+
+  it('真实案例 8：淘宝/天猫物流详情页（拦截粘连时间10-2610:14与打码手机86-186****9280、圆通不被菜鸟覆盖、提取无标签地址与下方商品备注）', () => {
+    const lines = [
+      { text: '已放入菜鸟驿站', left: 538, top: 438, right: 788, bottom: 483, height: 45 },
+      { text: '距收货地1.1公里', left: 535, top: 493, right: 765, bottom: 534, height: 41 },
+      { text: '圆通速递YT7651877599773 复制 打电话', left: 95, top: 676, right: 877, bottom: 718, height: 42 },
+      { text: '待取件10-2610:14', left: 92, top: 757, right: 415, bottom: 802, height: 45 },
+      { text: '天津中医药大学新校区菜鸟驿站', left: 119, top: 842, right: 610, bottom: 887, height: 45 },
+      { text: '天津市静海县杨城庄天津中医药大学新校区', left: 120, top: 897, right: 682, bottom: 934, height: 37 },
+      { text: '取件码3 347-3-1315 复制', left: 118, top: 954, right: 663, bottom: 1018, height: 64 },
+      { text: '查看更多物流明细', left: 96, top: 1093, right: 368, bottom: 1134, height: 41 },
+      { text: '送至鄱阳湖路10号天津中医药大学新校区菜鸟', left: 95, top: 1192, right: 851, bottom: 1238, height: 46 },
+      { text: '驿站', left: 94, top: 1235, right: 187, bottom: 1285, height: 50 },
+      { text: '于瑞86-186****9280 0号码保护中取件出示虚拟号>', left: 94, top: 1297, right: 772, bottom: 1338, height: 41 },
+      { text: '天猫Oristaco旗舰店>', left: 29, top: 1460, right: 400, bottom: 1505, height: 45 },
+      { text: '一二和布布小熊帽儿耳机包硅.. ￥46.1', left: 252, top: 1540, right: 878, bottom: 1585, height: 45 },
+      { text: '憨憨小骑士【拆盒确认】', left: 251, top: 1594, right: 592, bottom: 1636, height: 42 },
+      { text: '退货宝大促价保不支持7天无理由 x1', left: 250, top: 1651, right: 872, bottom: 1690, height: 39 },
+      { text: '查看全部订单信息', left: 303, top: 1744, right: 605, bottom: 1785, height: 41 },
+    ];
+
+    const { infos } = extractPackagesFromOcrResult({
+      text: lines.map((l) => l.text).join('\n'),
+      blockCount: lines.length,
+      imageWidth: 906,
+      imageHeight: 2048,
+      lines,
+    });
+
+    expect(infos).toHaveLength(1);
+    expect(infos[0]).toMatchObject({
+      pickupCode: '347-3-1315',
+      courier: '圆通',
+      location: '天津中医药大学新校区菜鸟驿站',
+      address: '天津市静海县杨城庄天津中医药大学新校区',
+      note: '一二和布布小熊帽儿耳机包硅…',
+    });
+  });
 });

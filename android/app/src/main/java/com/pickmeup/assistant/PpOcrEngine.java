@@ -239,7 +239,7 @@ public final class PpOcrEngine {
 
         float scaleX = (float) origW / (float) mapW;
         float scaleY = (float) origH / (float) mapH;
-        List<Rect> boxes = new ArrayList<>();
+        List<int[]> rawComponents = new ArrayList<>();
 
         for (int idx = 0; idx < total; idx++) {
             if (visited[idx] || probMap[idx] < DET_BINARY_THRESH) {
@@ -311,14 +311,56 @@ public final class PpOcrEngine {
                 continue;
             }
 
+            rawComponents.add(new int[] { minX, minY, maxX, maxY });
+        }
+
+        List<Rect> boxes = new ArrayList<>(rawComponents.size());
+        for (int i = 0; i < rawComponents.size(); i++) {
+            int[] comp = rawComponents.get(i);
+            int minX = comp[0];
+            int minY = comp[1];
+            int maxX = comp[2];
+            int maxY = comp[3];
+            int bw = maxX - minX + 1;
+            int bh = maxY - minY + 1;
+
             // DBNet 矩形 Unclip 距离：area * unclipRatio / perimeter
             float distance = (bw * bh * DET_UNCLIP_RATIO) / (2.0f * (bw + bh));
             float expandX = distance * 1.18f + 1.5f;
             float expandY = distance * 0.95f + 1.0f;
 
-            int left = clamp((int) Math.floor((minX - expandX) * scaleX), 0, origW - 1);
+            float expLeft = minX - expandX;
+            float expRight = maxX + 1 + expandX;
+
+            // 防侵占同行紧邻文字框（如小字「取件码」紧贴大字「347-3-1315」，避免左框右扩蹭入大字首字符）
+            for (int j = 0; j < rawComponents.size(); j++) {
+                if (i == j) continue;
+                int[] other = rawComponents.get(j);
+                int oMinY = other[1];
+                int oMaxY = other[3];
+                int vOverlap = Math.min(maxY, oMaxY) - Math.max(minY, oMinY) + 1;
+                if (vOverlap <= 0) continue;
+                int minH = Math.min(bh, oMaxY - oMinY + 1);
+                if (vOverlap < minH * 0.35f) continue;
+
+                int oMinX = other[0];
+                int oMaxX = other[2];
+                if (oMinX >= maxX) {
+                    float mid = (maxX + 1 + oMinX) * 0.5f;
+                    if (expRight > mid) {
+                        expRight = mid;
+                    }
+                } else if (oMaxX <= minX) {
+                    float mid = (oMaxX + 1 + minX) * 0.5f;
+                    if (expLeft < mid) {
+                        expLeft = mid;
+                    }
+                }
+            }
+
+            int left = clamp((int) Math.floor(expLeft * scaleX), 0, origW - 1);
             int top = clamp((int) Math.floor((minY - expandY) * scaleY), 0, origH - 1);
-            int right = clamp((int) Math.ceil((maxX + 1 + expandX) * scaleX), left + 1, origW);
+            int right = clamp((int) Math.ceil(expRight * scaleX), left + 1, origW);
             int bottom = clamp((int) Math.ceil((maxY + 1 + expandY) * scaleY), top + 1, origH);
 
             if ((right - left) < 6 || (bottom - top) < 6) {

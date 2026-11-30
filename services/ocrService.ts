@@ -1,7 +1,7 @@
 import { PluginListenerHandle, registerPlugin } from '@capacitor/core';
 import { ExtractedInfo } from '../types';
 import { extractInfosFromTextSync } from './extractionService';
-import { detectCourierName } from './courierIcons';
+import { detectCourierName, isStationBrandName } from './courierIcons';
 import {
   extractAddressFromText,
   extractLocationFromText,
@@ -204,23 +204,30 @@ const BARE_GENERIC_STATION_NAMES = new Set([
 const BUILDING_ADDRESS_LINE_REGEX =
   /^(?:[A-Za-z0-9一二三四五六七八九十东南北西]{1,6}(?:栋|幢|号楼|号院|区|座|单元|期|门)[^\n]{1,24}(?:号|室|铺|旁|口|楼|层|柜))$/;
 
+/** 无「地址：」标签的行政区划/街道详细地址行（如 淘宝物流页驿站下方「天津市静海县杨城庄天津中医药大学新校区」） */
+const REGION_ADDRESS_LINE_REGEX =
+  /^(?:[\u4e00-\u9fff]{2,5}(?:省|市|自治区))?[\u4e00-\u9fff]{2,6}(?:市|区|县|旗|镇|乡|街道)[^\n，。；,;]{2,42}$/;
+
+const NON_ADDRESS_LINE_NOISE_REGEX =
+  /(?:取件码|取货码|提货码|复制|打电话|查看|物流|订单|旗舰店|专卖店|退货|实付|待取件|待收货|号码保护|虚拟号|距收货地|告诉我|告诉TA)/;
+
 /** 显式物品/商品标签（顺丰/菜鸟/快递详情等） */
 const EXPLICIT_ITEM_NOTE_REGEX =
   /(?:商品名称|商品信息|物品名称|托寄物|内件名称|内件|品名|快件内容|物品)[：:\s]+([^\n]{2,40})/;
 
 /** 电商订单截图上下文信号（仅当卡片具备订单特征时才启发式提取商品标题作为备注，避免短信误提） */
 const ECOMMERCE_ORDER_CONTEXT_REGEX =
-  /(?:待收货|实付|申请退款|确认收货|查看物流|旗舰店|专卖店|专营店|精选店|回头客好店|五星好店|7天无理由|退货包运费|免运费|[¥￥]\s*\d)/;
+  /(?:待收货|实付|申请退款|确认收货|查看物流|查看全部订单|旗舰店|专卖店|专营店|精选店|回头客好店|五星好店|天猫|7天无理由|退货包运费|退货宝|大促价保|免运费|[¥￥]\s*\d)/;
 
 /** 订单卡片中的非商品标题行（店铺名、促销标签、按钮、订单统计、物流行等） */
 const NON_ITEM_TITLE_LINE_REGEX =
-  /(?:我的订单|改版前|改版后|全部\s*\d|待付款|拼团中|打包中|待收货|已签收\s*\d|待取件\s*\d|派件中\s*\d|运输中|旗舰店|专卖店|专营店|精选店|回头客好店|五星好店|官方店|7天无理由|退货包运费|运费险|极速退款|先用后付|百亿补贴|官方立减|免运费|实付|合计|申请退款|查看物流|确认收货|查看订单|再来一单|延长收货|取件码|取货码|提货码|拼多多驿站|菜鸟驿站|丰巢|快递柜|服务站|极兔|韵达|中通|圆通|申通|顺丰|京东|邮政|德邦|运单号|单号|已按预计|送达|导航去取件|导航$|^[>›»]+$)/;
+  /(?:我的订单|改版前|改版后|全部\s*\d|待付款|拼团中|打包中|待收货|已签收\s*\d|待取件|派件中\s*\d|运输中|旗舰店|专卖店|专营店|精选店|回头客好店|五星好店|官方店|天猫|7天无理由|不支持7天|退货包运费|退货宝|大促价保|运费险|极速退款|先用后付|百亿补贴|官方立减|免运费|实付|合计|申请退款|查看物流|查看更多物流|确认收货|查看订单|查看全部订单|再来一单|延长收货|取件码|取货码|提货码|拼多多驿站|菜鸟驿站|丰巢|快递柜|服务站|极兔|韵达|中通|圆通|申通|顺丰|京东|邮政|德邦|运单号|单号|已按预计|送达|导航去取件|导航$|距收货地|号码保护|虚拟号|告诉TA|送至|客服|打电话|^[>›»]+$)/;
 
 const ORDER_FOOTER_BOUNDARY_REGEX =
-  /(?:实付|合计|7天无理由|退货包运费|申请退款|查看物流|确认收货|免运费)/;
+  /(?:实付|合计|7天无理由|不支持7天|退货包运费|退货宝|大促价保|申请退款|查看物流|查看全部订单|确认收货|免运费)/;
 
 const SHOP_HEADER_LINE_REGEX =
-  /(?:旗舰店|专卖店|专营店|精选店|回头客好店|五星好店|官方店|待收货|暖通馆|专营|官方旗舰)/;
+  /(?:旗舰店|专卖店|专营店|精选店|回头客好店|五星好店|官方店|待收货|暖通馆|专营|官方旗舰|天猫)/;
 
 const SKU_SPEC_START_REGEX = /^(?:【|\[|规格|颜色|尺码|尺寸|套餐|款式|型号)/;
 
@@ -289,7 +296,7 @@ export const isNonPickupCodeCandidate = (code: string, lineText = ''): boolean =
     return true;
   }
 
-  // 400/800 客服热线、座机、手机号分段
+  // 400/800 客服热线、座机、手机号分段、国际区号+手机号前缀（如 86-186****9280）
   if (/^(?:400|800)-\d{3,4}-\d{3,4}$/.test(normalized)) {
     return true;
   }
@@ -299,12 +306,31 @@ export const isNonPickupCodeCandidate = (code: string, lineText = ''): boolean =
   if (/^1[3-9]\d-\d{4}-\d{4}$/.test(normalized)) {
     return true;
   }
+  if (/^(?:86|0086)-1[3-9]\d(?:\d{0,8})?$/.test(normalized)) {
+    return true;
+  }
 
   // 快递运单号（9位及以上纯数字或常见快递单号前缀）
   if (/^\d{9,}$/.test(normalized)) {
     return true;
   }
   if (/^(?:SF|YT|ZT|ST|YD|JT|JD|EMS|DPK|KK|KY)\d{7,}$/i.test(normalized)) {
+    return true;
+  }
+
+  const escapedCode = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+  // 粘连时间戳（如「待取件10-2610:14」中的 10-2610 紧贴 :14）或日期+时间拼接
+  if (lineText && new RegExp(`${escapedCode}\\s*[:：]\\s*\\d{2}`).test(lineText)) {
+    return true;
+  }
+
+  // 打码脱敏手机号/虚拟号片段（如「86-186****9280」「138-1234****」紧贴星号或隐私保护文案）
+  if (
+    lineText &&
+    (new RegExp(`${escapedCode}\\s*\\*{2,}`).test(lineText) ||
+      new RegExp(`\\*{2,}\\s*${escapedCode}`).test(lineText))
+  ) {
     return true;
   }
 
@@ -319,7 +345,7 @@ export const isNonPickupCodeCandidate = (code: string, lineText = ''): boolean =
   // 明确标注为运单号/单号/订单号/手机号/电话/客服紧邻的数字
   if (
     lineText &&
-    new RegExp(`(?:运单号|快递单号|单号|订单号|电话|客服|热线|手机)[：:\\s]*${normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(
+    new RegExp(`(?:运单号|快递单号|单号|订单号|电话|客服|热线|手机)[：:\\s]*${escapedCode}`, 'i').test(
       lineText
     )
   ) {
@@ -463,6 +489,18 @@ export const normalizeOcrText = (rawText: string): string => {
     }
   );
 
+  // 修复日期与时间粘连（如「待取件10-2610:14」->「待取件 10-26 10:14」），防止 10-2610 被误判为取件码
+  normalized = normalized.replace(
+    /(?<!\d)((?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01]))((?:[01]\d|2[0-3]):[0-5]\d)/g,
+    '$1 $2'
+  );
+
+  // 修复左框轻微蹭入大字取件码首字符导致的重复前缀（如「取件码3 347-3-1315」->「取件码：347-3-1315」）
+  normalized = normalized.replace(
+    /(取件码|取货码|提货码)[：:\s]*([A-Za-z0-9])\s+(\2[A-Za-z0-9OolI|-]{3,15})/g,
+    '$1：$3'
+  );
+
   // 修复强标签后同行取件码（兼容引号/括号包裹，如「取件码『39315913』」->「取件码：39315913」）里的 O/l/| 混淆
   normalized = normalized.replace(
     /(取件码|取货码|提货码|可凭)[：:\s]*[『「【\["'“‘(（《]?\s*([A-Za-z0-9OolI|-]{4,16})\s*[』」】\]"'”’)）》]?/g,
@@ -495,7 +533,7 @@ const hasParcelContext = (text: string): boolean => {
 const cleanScreenshotLocation = (raw: string): string => {
   return raw
     .replace(/^(?:【[^】]{1,12}】|\[[^\]]{1,12}\])\s*/, '')
-    .replace(/^(?:到|至|在|前往|去|取件地点[：:\s]*|取件地址[：:\s]*|驿站[：:\s]*)/, '')
+    .replace(/^(?:已放入|已存入|已到达|已到|已送达|送至|到|至|在|前往|去|取件地点[：:\s]*|取件地址[：:\s]*|驿站[：:\s]*)/, '')
     .replace(/^[^A-Za-z0-9\u4e00-\u9fff]+/, '')
     .replace(/\s*(?:导航去取件|导航|联系驿站|查看详情|详情|去取件|[>›»\.…]+)\s*$/g, '')
     .replace(/\s*(?:导航去取件|导航|联系驿站|查看详情|详情|去取件)\s*$/, '')
@@ -573,6 +611,21 @@ const extractScreenshotAddress = (text: string): string | undefined => {
       return lines[i];
     }
   }
+
+  // 匹配无「地址：」标签的独立行政区划详细地址行（如淘宝物流页驿站名下方的「天津市静海县杨城庄...」）
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (
+      line.length >= 8 &&
+      line.length <= 48 &&
+      !NON_ADDRESS_LINE_NOISE_REGEX.test(line) &&
+      !STATION_HEADER_PATTERN.test(line) &&
+      REGION_ADDRESS_LINE_REGEX.test(line)
+    ) {
+      return line;
+    }
+  }
+
   return undefined;
 };
 
@@ -604,56 +657,34 @@ const formatItemNote = (raw: string): string | undefined => {
   return `${cleaned.slice(0, MAX_NOTE_LEN - 1).replace(/[，,、\s…]+$/, '')}…`;
 };
 
-/**
- * 从截图局部上下文提取物品/商品备注：
- * 1. 优先匹配显式标签（物品/商品名称/托寄物/内件/品名）；
- * 2. 若上下文具备电商订单特征（如拼多多/淘宝/京东待收货页），提取紧邻取件码上方订单卡片中的商品标题；
- * 3. 普通取件短信无商品信息时返回 undefined，绝不胡乱填充备注。
- */
-export const extractScreenshotItemNote = (
-  lines: string[],
-  searchStart: number,
-  anchorIndex: number,
-  searchEnd: number
-): string | undefined => {
-  const safeStart = Math.max(0, searchStart);
-  const safeEnd = Math.min(lines.length - 1, searchEnd);
-  const localWindow = lines.slice(safeStart, safeEnd + 1);
-  const windowText = localWindow.join('\n');
-
-  // 1) 显式物品/托寄物标签
-  const explicitMatch = EXPLICIT_ITEM_NOTE_REGEX.exec(windowText);
-  if (explicitMatch?.[1]) {
-    const candidate = cleanItemNoteLine(explicitMatch[1]);
-    if (!NON_ITEM_TITLE_LINE_REGEX.test(candidate)) {
-      return formatItemNote(candidate);
-    }
-  }
-
-  // 2) 仅在具备电商订单信号时启发式提取商品标题
-  const preLines = lines.slice(safeStart, Math.max(safeStart, anchorIndex));
-  const preText = preLines.join('\n');
-  if (preLines.length === 0 || !ECOMMERCE_ORDER_CONTEXT_REGEX.test(preText)) {
+const scanOrderItemTitleFromLines = (segmentLines: string[]): string | undefined => {
+  if (segmentLines.length === 0) return undefined;
+  const segmentText = segmentLines.join('\n');
+  if (!ECOMMERCE_ORDER_CONTEXT_REGEX.test(segmentText)) {
     return undefined;
   }
 
-  // 定位紧邻该取件码上方最近一个店铺标题行（商品标题通常紧随其后）
+  // 定位最近一个店铺标题行（商品标题通常紧随其后）
   let scanFrom = 0;
-  for (let i = preLines.length - 1; i >= 0; i -= 1) {
-    if (SHOP_HEADER_LINE_REGEX.test(preLines[i])) {
+  for (let i = segmentLines.length - 1; i >= 0; i -= 1) {
+    if (SHOP_HEADER_LINE_REGEX.test(segmentLines[i])) {
       scanFrom = i + 1;
       break;
     }
   }
 
   const titleParts: string[] = [];
-  for (let i = scanFrom; i < preLines.length; i += 1) {
-    const rawLine = preLines[i];
+  for (let i = scanFrom; i < segmentLines.length; i += 1) {
+    const rawLine = segmentLines[i];
     if (ORDER_FOOTER_BOUNDARY_REGEX.test(rawLine)) {
       if (titleParts.length > 0) break;
       continue;
     }
-    if (NON_ITEM_TITLE_LINE_REGEX.test(rawLine) || BUILDING_ADDRESS_LINE_REGEX.test(rawLine)) {
+    if (
+      NON_ITEM_TITLE_LINE_REGEX.test(rawLine) ||
+      BUILDING_ADDRESS_LINE_REGEX.test(rawLine) ||
+      REGION_ADDRESS_LINE_REGEX.test(rawLine)
+    ) {
       if (titleParts.length > 0) break;
       continue;
     }
@@ -679,7 +710,7 @@ export const extractScreenshotItemNote = (
       titleParts.length === 1 &&
       titleParts[0].length >= 10 &&
       !SKU_SPEC_START_REGEX.test(cleaned) &&
-      !/(?:升级款|旗舰款|标准款|基础款|均码|颜色分类)/.test(cleaned)
+      !/(?:升级款|旗舰款|标准款|基础款|均码|颜色分类|【|\[)/.test(cleaned)
     ) {
       titleParts.push(cleaned);
     }
@@ -691,6 +722,45 @@ export const extractScreenshotItemNote = (
   }
 
   return formatItemNote(titleParts.join(''));
+};
+
+/**
+ * 从截图局部上下文提取物品/商品备注：
+ * 1. 优先匹配显式标签（物品/商品名称/托寄物/内件/品名）；
+ * 2. 若上下文具备电商订单特征（如拼多多/淘宝/京东待收货或物流详情页），优先扫描取件码上方订单卡片，
+ *    若未命中再扫描下方订单卡片（覆盖淘宝/天猫物流详情页「上物流取件码、下商品信息」排版）；
+ * 3. 普通取件短信无商品信息时返回 undefined，绝不胡乱填充备注。
+ */
+export const extractScreenshotItemNote = (
+  lines: string[],
+  searchStart: number,
+  anchorIndex: number,
+  searchEnd: number
+): string | undefined => {
+  const safeStart = Math.max(0, searchStart);
+  const safeEnd = Math.min(lines.length - 1, searchEnd);
+  const localWindow = lines.slice(safeStart, safeEnd + 1);
+  const windowText = localWindow.join('\n');
+
+  // 1) 显式物品/托寄物标签
+  const explicitMatch = EXPLICIT_ITEM_NOTE_REGEX.exec(windowText);
+  if (explicitMatch?.[1]) {
+    const candidate = cleanItemNoteLine(explicitMatch[1]);
+    if (!NON_ITEM_TITLE_LINE_REGEX.test(candidate)) {
+      return formatItemNote(candidate);
+    }
+  }
+
+  // 2) 优先扫描取件码上方订单卡片（拼多多/淘宝待收货列表）
+  const preLines = lines.slice(safeStart, Math.max(safeStart, anchorIndex));
+  const noteAbove = scanOrderItemTitleFromLines(preLines);
+  if (noteAbove) {
+    return noteAbove;
+  }
+
+  // 3) 回退扫描取件码下方订单卡片（淘宝/天猫物流详情页：上方物流取件码、下方商品卡片）
+  const postLines = lines.slice(Math.min(lines.length, anchorIndex + 1), safeEnd + 1);
+  return scanOrderItemTitleFromLines(postLines);
 };
 
 interface LineAnchor {
@@ -1012,6 +1082,18 @@ const extractCardCandidatesFromLines = (
     }
   }
 
+  if (candidates.length === 1 && !candidates[0].info.note) {
+    const codeStr = candidates[0].info.pickupCode;
+    const anchorLineIdx = Math.max(
+      0,
+      lines.findIndex((l) => l.includes(codeStr))
+    );
+    const globalNote = extractScreenshotItemNote(lines, 0, anchorLineIdx, lines.length - 1);
+    if (globalNote) {
+      candidates[0].info.note = globalNote;
+    }
+  }
+
   return candidates;
 };
 
@@ -1179,10 +1261,20 @@ const extractCandidatesFromSpatialLayout = (
     const stripSfFallback = (s: string) => s.replace(/sf\s*自营/gi, '');
     const anchorCourier = detectCourierName(stripSfFallback(anchorLineText));
     const cardCourier = detectCourierName(stripSfFallback(clusterNormalized), undefined, resolvedLocation);
+    // 具体承运商（圆通/中通/顺丰等）严格优先于代收平台（菜鸟/丰巢/兔喜等），
+    // 防止物流详情页里「圆通速递」在上方栏、「菜鸟驿站」在取件码卡片内导致圆通被菜鸟覆盖
+    const scoreCourier = (name: string, baseCarrierScore: number, baseStationScore: number): ScoredSlot<string> | null => {
+      if (!name || name === '未知') return null;
+      return {
+        value: name,
+        score: isStationBrandName(name) ? baseStationScore : baseCarrierScore,
+        source: name,
+      };
+    };
     const courierSlot: ScoredSlot<string> | undefined = pickBestScoredSlot<string>([
-      anchorCourier !== '未知' ? { value: anchorCourier, score: 95, source: 'anchor-line' } : null,
-      cardCourier !== '未知' ? { value: cardCourier, score: 85, source: 'card-text' } : null,
-      globalCourier !== '未知' ? { value: globalCourier, score: 55, source: 'global-text' } : null,
+      scoreCourier(anchorCourier, 100, 45),
+      scoreCourier(cardCourier, 90, 40),
+      scoreCourier(globalCourier, 78, 30),
     ]);
     const resolvedCourier = courierSlot?.value || '未知';
 
@@ -1235,6 +1327,21 @@ const extractCandidatesFromSpatialLayout = (
       };
       candidateByCode.set(normalizedCode, created);
       candidates.push(created);
+    }
+  }
+
+  // 单包裹物流详情页（如淘宝/天猫物流页）：商品卡片通常作为独立视觉块位于取件码卡片下方，
+  // 若唯一候选包裹尚未提取到物品备注，则在整图文本中补充提取商品标题
+  if (candidates.length === 1 && !candidates[0].info.note) {
+    const allLines = fullNormalizedText.split('\n').filter(Boolean);
+    const codeStr = candidates[0].info.pickupCode;
+    const anchorLineIdx = Math.max(
+      0,
+      allLines.findIndex((l) => l.includes(codeStr))
+    );
+    const globalNote = extractScreenshotItemNote(allLines, 0, anchorLineIdx, allLines.length - 1);
+    if (globalNote) {
+      candidates[0].info.note = globalNote;
     }
   }
 
