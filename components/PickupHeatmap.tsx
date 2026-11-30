@@ -14,6 +14,12 @@ import {
 import BottomSheet from './BottomSheet';
 import CourierBadge from './CourierBadge';
 
+interface PickupStatsContentProps {
+  packages: StatPackageItem[];
+  onCopySuccess?: (code: string) => void;
+  isActive?: boolean;
+}
+
 interface PickupHeatmapModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -39,11 +45,10 @@ const WEEK_BLOCK_STYLES = [
   'bg-indigo-700 dark:bg-indigo-400',
 ];
 
-const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
-  isOpen,
-  onClose,
+export const PickupStatsContent: React.FC<PickupStatsContentProps> = memo(({
   packages,
   onCopySuccess,
+  isActive = true,
 }) => {
   const [viewMode, setViewMode] = useState<ViewMode>('calendar');
   const [metric, setMetric] = useState<HeatmapMetric>('arrival');
@@ -64,9 +69,9 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
     [packages, metric]
   );
 
-  // 打开弹窗或切换口径时，默认选中今天（若今天有数据）或最近一天有包裹的日期
+  // 打开或切换口径时，默认选中今天（若今天有数据）或最近一天有包裹的日期
   useEffect(() => {
-    if (!isOpen) return;
+    if (!isActive) return;
     const now = new Date();
     setMonthCursor({ year: now.getFullYear(), month: now.getMonth() });
     const todayKey = formatDateKey(now);
@@ -76,7 +81,7 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
     }
     const sortedKeys = Array.from<string>(itemsByDate.keys()).sort((a, b) => b.localeCompare(a));
     setSelectedDate(sortedKeys[0] ?? null);
-  }, [isOpen, itemsByDate]);
+  }, [isActive, itemsByDate]);
 
   const calendarGrid = useMemo(
     () => buildCalendarMonthGrid(itemsByDate, monthCursor.year, monthCursor.month),
@@ -128,34 +133,7 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
     : '';
 
   return (
-    <BottomSheet isOpen={isOpen} onClose={onClose} maxHeightClass="max-h-[92vh]">
-      <div className="px-5 pb-3 flex items-center justify-between border-b border-slate-100 dark:border-slate-800/80">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white tracking-tight">
-            取件频次热力图
-          </h2>
-          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-            {metric === 'arrival' ? '按包裹到达日期统计' : '按确认取件日期统计'} · 含历史归档
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="关闭统计弹窗"
-          className="w-8 h-8 flex items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300 active-scale"
-        >
-          <svg
-            xmlns="http://www.w3.org/2000/svg"
-            viewBox="0 0 20 20"
-            fill="currentColor"
-            className="w-5 h-5"
-          >
-            <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
-          </svg>
-        </button>
-      </div>
-
-      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4 no-scrollbar">
+    <div className="space-y-4">
         {/* 顶部 KPI 摘要卡片 */}
         <div className="grid grid-cols-3 gap-2.5">
           <div className="p-3 rounded-2xl bg-blue-50/80 dark:bg-blue-950/35 border border-blue-100 dark:border-blue-900/40">
@@ -543,6 +521,49 @@ const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
             </div>
           </div>
         )}
+    </div>
+  );
+});
+
+const PickupHeatmapModal: React.FC<PickupHeatmapModalProps> = ({
+  isOpen,
+  onClose,
+  packages,
+  onCopySuccess,
+}) => {
+  return (
+    <BottomSheet isOpen={isOpen} onClose={onClose} maxHeightClass="max-h-[92vh]">
+      <div className="px-5 pb-3 flex items-center justify-between border-b border-slate-100 dark:border-slate-800/80">
+        <div>
+          <h2 className="text-lg font-bold text-slate-900 dark:text-white tracking-tight">
+            取件频次热力图
+          </h2>
+          <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+            近 12 周与月历取件统计 · 含历史归档
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="关闭统计弹窗"
+          className="w-8 h-8 flex items-center justify-center rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-300 active-scale"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            viewBox="0 0 20 20"
+            fill="currentColor"
+            className="w-5 h-5"
+          >
+            <path d="M6.28 5.22a.75.75 0 00-1.06 1.06L8.94 10l-3.72 3.72a.75.75 0 101.06 1.06L10 11.06l3.72 3.72a.75.75 0 101.06-1.06L11.06 10l3.72-3.72a.75.75 0 00-1.06-1.06L10 8.94 6.28 5.22z" />
+          </svg>
+        </button>
+      </div>
+      <div className="flex-1 overflow-y-auto px-5 py-4 no-scrollbar">
+        <PickupStatsContent
+          packages={packages}
+          onCopySuccess={onCopySuccess}
+          isActive={isOpen}
+        />
       </div>
     </BottomSheet>
   );

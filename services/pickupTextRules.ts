@@ -63,14 +63,14 @@ const BLOCKED_SERVICE_CODES = new Set([
 ]);
 
 /** 柜格/门店段式取件码，如 1-5-0366、5-1-1-6154、1 - 5 - 0366 */
-export const SEGMENTED_CODE_SOURCE = String.raw`[A-Za-z0-9]{1,4}(?:\s*[-－]\s*[A-Za-z0-9]{1,4}){1,4}`;
-export const SIMPLE_CODE_SOURCE = String.raw`[A-Za-z0-9\-－]{4,16}`;
+export const SEGMENTED_CODE_SOURCE = String.raw`[A-Za-z0-9]{1,4}(?:\s*[-－–—−﹣]\s*[A-Za-z0-9]{1,4}){1,4}`;
+export const SIMPLE_CODE_SOURCE = String.raw`[A-Za-z0-9\-－–—−﹣]{4,16}`;
 
 const CODE_TOKEN_SOURCE = String.raw`(?:${SEGMENTED_CODE_SOURCE}|${SIMPLE_CODE_SOURCE})`;
 const MULTI_CODE_LIST_SOURCE = String.raw`${CODE_TOKEN_SOURCE}(?:\s*[,，、/或和]\s*${CODE_TOKEN_SOURCE})*`;
 
 const EXPLICIT_PICKUP_HINT =
-  /(?:取件码|取货码|提货码|可凭|凭)[：:\s]*[A-Za-z0-9\-－\s]{3,24}/i;
+  /(?:取件码|取货码|提货码|可凭|凭)[：:\s]*[A-Za-z0-9\-－–—−﹣\s]{3,24}/i;
 
 const STORE_PICKUP_HINT = /可凭[\s\S]{0,24}(?:到店|到柜|提取|取件|取货)/i;
 
@@ -97,7 +97,7 @@ const containsAny = (text: string, keywords: string[]): boolean =>
   keywords.some((keyword) => text.includes(keyword.toLowerCase()));
 
 export const normalizePickupCode = (code: string): string =>
-  code.replace(/\s*[-－]\s*/g, '-').replace(/\s+/g, '').trim().toUpperCase();
+  code.replace(/\s*[-－–—−﹣]\s*/g, '-').replace(/\s+/g, '').trim().toUpperCase();
 
 export const isValidPickupCode = (
   code: string,

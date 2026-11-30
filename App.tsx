@@ -4,19 +4,37 @@ import { PackageData } from './types';
 import { isNativePlatform } from './services/smsService';
 import { normalizePickupCode } from './services/pickupTextRules';
 import { isVisibleInList } from './services/packageLifecycle';
+import { extractInfosFromTextSync } from './services/extractionService';
+import {
+  OcrReader,
+  OcrImageItem,
+  SharedBatchPayload,
+  extractPackagesFromOcrText,
+  getOcrAutoDeletePreference,
+} from './services/ocrService';
+import { IncomingPackageInput } from './services/packageLifecycle';
 import { useTheme } from './hooks/useTheme';
 import { usePackages } from './hooks/usePackages';
 import { useSmsAutoSync } from './hooks/useSmsAutoSync';
 import { useAppUpdate } from './hooks/useAppUpdate';
 import PackageCard from './components/PackageCard';
-import AddPackageModal from './components/AddPackageModal';
 import EditPackageModal from './components/EditPackageModal';
 import SmsImportModal from './components/SmsImportModal';
 import ConfirmDialog from './components/ConfirmDialog';
 import Onboarding from './components/Onboarding';
-import PickupHeatmapModal from './components/PickupHeatmap';
 import PackageListToolbar from './components/PackageListToolbar';
 import UpdateModal from './components/UpdateModal';
+import ImportTabView, { ImportSubTab } from './components/ImportTabView';
+import SettingsStatsView from './components/SettingsStatsView';
+import BottomSheet from './components/BottomSheet';
+
+type MainTab = 'packages' | 'import' | 'settings';
+
+interface ShareReviewState {
+  image: OcrImageItem;
+  text: string;
+  errorMessage: string;
+}
 
 const SEARCH_DEBOUNCE_MS = 180;
 
@@ -56,10 +74,12 @@ const App: React.FC = () => {
     dismissBanner,
   } = useAppUpdate();
 
+  const [activeTab, setActiveTab] = useState<MainTab>('packages');
+  const [importSubTab, setImportSubTab] = useState<ImportSubTab>('ocr');
+  const [importPrefillText, setImportPrefillText] = useState('');
+
   const [filter, setFilter] = useState<'active' | 'history'>('active');
-  const [isAddModalOpen, setIsAddModalOpen] = useState(false);
   const [isSmsModalOpen, setIsSmsModalOpen] = useState(false);
-  const [isHeatmapOpen, setIsHeatmapOpen] = useState(false);
   const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
   const [editingPackage, setEditingPackage] = useState<PackageData | null>(null);
   const [showOnboarding, setShowOnboarding] = useState(() => {
@@ -83,10 +103,17 @@ const App: React.FC = () => {
   const [courierFilter, setCourierFilter] = useState('all');
   const [selectionMode, setSelectionMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+
   const [copyToastCode, setCopyToastCode] = useState<string | null>(null);
+  const [actionToast, setActionToast] = useState<string | null>(null);
+  const [shareProcessingText, setShareProcessingText] = useState<string | null>(null);
+  const [shareReview, setShareReview] = useState<ShareReviewState | null>(null);
+
   const [, startTransition] = useTransition();
   const searchDebounceTimerRef = useRef<number | null>(null);
   const copyToastTimerRef = useRef<number | null>(null);
+  const actionToastTimerRef = useRef<number | null>(null);
+  const processedShareIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     localStorage.setItem('packages_sort_by', sortBy);
@@ -101,10 +128,233 @@ const App: React.FC = () => {
       if (copyToastTimerRef.current) {
         window.clearTimeout(copyToastTimerRef.current);
       }
+      if (actionToastTimerRef.current) {
+        window.clearTimeout(actionToastTimerRef.current);
+      }
     };
   }, []);
 
-  // Android 物理返回键拦截：优先关闭弹窗/面板/多选，最后才退出应用
+  const showNoticeToast = useCallback((message: string) => {
+    setActionToast(message);
+    if (actionToastTimerRef.current) {
+      window.clearTimeout(actionToastTimerRef.current);
+    }
+    actionToastTimerRef.current = window.setTimeout(() => {
+      setActionToast(null);
+      actionToastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  const handleCompleteOnboarding = useCallback(() => {
+    localStorage.setItem('has_seen_onboarding', 'true');
+    setShowOnboarding(false);
+  }, []);
+
+  // 系统分享自动 OCR 入库与删图处理
+  const processSharedBatch = useCallback(
+    async (batch: SharedBatchPayload) => {
+      if (!batch?.batchId || processedShareIdsRef.current.has(batch.batchId)) {
+        return;
+      }
+      processedShareIdsRef.current.add(batch.batchId);
+
+      if (showOnboarding) {
+        handleCompleteOnboarding();
+      }
+
+      if (batch.kind === 'text' && batch.text) {
+        try {
+          const infos = extractInfosFromTextSync(batch.text);
+          const result = addPackagesBatch(
+            infos.map((info) => ({
+              info,
+              originalText: batch.text!,
+              sender: '系统分享',
+            }))
+          );
+          setActiveTab('packages');
+          setFilter('active');
+          if (result.addedCount > 0 || result.updatedCount > 0) {
+            showNoticeToast(`已从分享导入 ${result.addedCount || result.updatedCount} 个包裹`);
+          } else {
+            showNoticeToast('分享的取件码已在列表中');
+          }
+        } catch {
+          setImportPrefillText(batch.text);
+          setImportSubTab('sms');
+          setActiveTab('import');
+          showNoticeToast('未能自动提取分享文本，可在此核对或手动填写');
+        }
+        return;
+      }
+
+      const sharedImages = batch.images || [];
+      if (sharedImages.length === 0) {
+        return;
+      }
+
+      const tempUrisToClean: string[] = [];
+      let failedReviewCandidate: ShareReviewState | null = null;
+
+      try {
+        setShareProcessingText(`正在本地 AI 识别分享的 ${sharedImages.length} 张图片…`);
+
+        const inputsWithSource: Array<{ image: OcrImageItem; input: IncomingPackageInput }> = [];
+        let failedCount = 0;
+
+        for (let i = 0; i < sharedImages.length; i += 1) {
+          const img = sharedImages[i];
+          if (img.tempUri) {
+            tempUrisToClean.push(img.tempUri);
+          }
+          if (sharedImages.length > 1) {
+            setShareProcessingText(`正在识别分享图片 (${i + 1}/${sharedImages.length})…`);
+          }
+
+          let recognizedText = '';
+          try {
+            const res = await OcrReader.recognizeImage({ uri: img.uri });
+            recognizedText = res.text || '';
+            const { normalizedText, infos } = extractPackagesFromOcrText(recognizedText);
+            for (const info of infos) {
+              inputsWithSource.push({
+                image: img,
+                input: {
+                  info,
+                  originalText: normalizedText,
+                  sourceTimestamp: img.dateAdded || Date.now(),
+                  preferSourceTimestamp: Boolean(img.dateAdded),
+                  sender: '分享识图',
+                },
+              });
+            }
+          } catch (err) {
+            failedCount += 1;
+            if (!failedReviewCandidate) {
+              failedReviewCandidate = {
+                image: img,
+                text: recognizedText,
+                errorMessage:
+                  err instanceof Error ? err.message : '未能从分享图片中提取取件码',
+              };
+            }
+          }
+        }
+
+        if (inputsWithSource.length === 0) {
+          if (failedReviewCandidate) {
+            setShareReview(failedReviewCandidate);
+          } else {
+            showNoticeToast('分享图片未识别出取件码');
+          }
+          return;
+        }
+
+        const mergeResult = addPackagesBatch(inputsWithSource.map((entry) => entry.input));
+        const addedIdSet = new Set(mergeResult.addedIds ?? []);
+        const updatedIdSet = new Set(mergeResult.updatedIds ?? []);
+        const affectedCodes = new Set<string>();
+        for (const pkg of mergeResult.next) {
+          if (addedIdSet.has(pkg.id) || updatedIdSet.has(pkg.id)) {
+            affectedCodes.add(normalizePickupCode(pkg.pickupCode));
+          }
+        }
+
+        const matchedMap = new Map<string, OcrImageItem>();
+        for (const entry of inputsWithSource) {
+          if (affectedCodes.has(normalizePickupCode(entry.input.info.pickupCode))) {
+            matchedMap.set(entry.image.uri, entry.image);
+          }
+        }
+        const matchedImages = Array.from(matchedMap.values());
+        const autoDelete = getOcrAutoDeletePreference();
+        const deletableUris = matchedImages
+          .map((img) => img.deleteUri)
+          .filter((uri): uri is string => Boolean(uri));
+        const hasNonMediaShare = matchedImages.some((img) => !img.deleteUri);
+
+        let deletedCount = 0;
+        let deleteCancelled = false;
+        if (autoDelete && deletableUris.length > 0) {
+          try {
+            const delOutcome = await OcrReader.deleteImages({ uris: deletableUris });
+            deletedCount = delOutcome.deletedCount;
+            deleteCancelled = Boolean(delOutcome.cancelled);
+          } catch {
+            // 忽略删图异常，不阻断入库结果提示
+          }
+        }
+
+        setActiveTab('packages');
+        setFilter('active');
+
+        const parts: string[] = [];
+        if (mergeResult.addedCount > 0) {
+          parts.push(`已通过分享导入 ${mergeResult.addedCount} 个包裹`);
+        } else if (mergeResult.updatedCount > 0) {
+          parts.push(`已更新 ${mergeResult.updatedCount} 个包裹`);
+        } else if (mergeResult.skippedCount > 0) {
+          parts.push('分享的取件码已在列表中');
+        }
+
+        if (autoDelete) {
+          if (deletedCount > 0) {
+            parts.push(`已自动删除 ${deletedCount} 张原图`);
+          } else if (deleteCancelled) {
+            parts.push('已取消删图，原图保留');
+          } else if (hasNonMediaShare && (mergeResult.addedCount > 0 || mergeResult.updatedCount > 0)) {
+            parts.push('私有分享图无法自动删原图');
+          }
+        }
+
+        if (failedCount > 0) {
+          parts.push(`${failedCount} 张未识别出取件码`);
+        }
+
+        if (parts.length > 0) {
+          showNoticeToast(parts.join('，'));
+        }
+
+        if (failedReviewCandidate && mergeResult.addedCount === 0 && mergeResult.updatedCount === 0) {
+          setShareReview(failedReviewCandidate);
+        }
+      } finally {
+        setShareProcessingText(null);
+        if (tempUrisToClean.length > 0) {
+          void OcrReader.cleanupTempFiles({ uris: tempUrisToClean }).catch(() => undefined);
+        }
+      }
+    },
+    [addPackagesBatch, handleCompleteOnboarding, showNoticeToast, showOnboarding]
+  );
+
+  useEffect(() => {
+    if (!isNative) return;
+    let active = true;
+
+    void OcrReader.consumePendingShares()
+      .then((res) => {
+        if (!active || !res?.batches?.length) return;
+        void (async () => {
+          for (const batch of res.batches) {
+            await processSharedBatch(batch);
+          }
+        })();
+      })
+      .catch(() => undefined);
+
+    const listenerPromise = OcrReader.addListener('shareReceived', (payload) => {
+      if (!active) return;
+      void processSharedBatch(payload);
+    });
+
+    return () => {
+      active = false;
+      void listenerPromise.then((handle) => handle.remove()).catch(() => undefined);
+    };
+  }, [isNative, processSharedBatch]);
+
+  // Android 物理返回键拦截：优先关闭弹窗/复核/多选/搜索，再返回待取列表，最后退出
   useEffect(() => {
     if (!isNativePlatform()) return;
 
@@ -120,36 +370,36 @@ const App: React.FC = () => {
         setDeleteConfirmId(null);
         return;
       }
-      if (editingPackage) {
-        setEditingPackage(null);
+      if (shareReview) {
+        setShareReview(null);
         return;
       }
-      if (isAddModalOpen) {
-        setIsAddModalOpen(false);
+      if (editingPackage) {
+        setEditingPackage(null);
         return;
       }
       if (isSmsModalOpen) {
         setIsSmsModalOpen(false);
         return;
       }
-      if (isHeatmapOpen) {
-        setIsHeatmapOpen(false);
-        return;
-      }
       if (isUpdateModalOpen) {
         setIsUpdateModalOpen(false);
         return;
       }
-      if (selectionMode) {
+      if (activeTab === 'packages' && selectionMode) {
         setSelectionMode(false);
         setSelectedIds(new Set());
         return;
       }
-      if (showFilterPanel || searchInput || courierFilter !== 'all') {
+      if (activeTab === 'packages' && (showFilterPanel || searchInput || courierFilter !== 'all')) {
         setShowFilterPanel(false);
         setSearchInput('');
         setSearchQuery('');
         setCourierFilter('all');
+        return;
+      }
+      if (activeTab !== 'packages') {
+        setActiveTab('packages');
         return;
       }
       void CapacitorApp.exitApp();
@@ -168,12 +418,12 @@ const App: React.FC = () => {
       }
     };
   }, [
+    activeTab,
     batchDeleteConfirmOpen,
     deleteConfirmId,
+    shareReview,
     editingPackage,
-    isAddModalOpen,
     isSmsModalOpen,
-    isHeatmapOpen,
     isUpdateModalOpen,
     selectionMode,
     showFilterPanel,
@@ -206,11 +456,6 @@ const App: React.FC = () => {
     },
     [startTransition]
   );
-
-  const handleCompleteOnboarding = useCallback(() => {
-    localStorage.setItem('has_seen_onboarding', 'true');
-    setShowOnboarding(false);
-  }, []);
 
   const handleDeleteRequest = useCallback((id: string) => {
     setDeleteConfirmId(id);
@@ -354,6 +599,39 @@ const App: React.FC = () => {
     setBatchDeleteConfirmOpen(false);
   }, [batchDelete, selectedIds]);
 
+  const handleShareReviewImport = async () => {
+    if (!shareReview) return;
+    try {
+      const { normalizedText, infos } = extractPackagesFromOcrText(shareReview.text);
+      const result = addPackagesBatch(
+        infos.map((info) => ({
+          info,
+          originalText: normalizedText,
+          sourceTimestamp: shareReview.image.dateAdded || Date.now(),
+          preferSourceTimestamp: Boolean(shareReview.image.dateAdded),
+          sender: '分享识图',
+        }))
+      );
+      if (result.addedCount > 0 || result.updatedCount > 0) {
+        const deleteUri = shareReview.image.deleteUri;
+        setShareReview(null);
+        if (getOcrAutoDeletePreference() && deleteUri) {
+          const outcome = await OcrReader.deleteImages({ uris: [deleteUri] }).catch(() => null);
+          showNoticeToast(
+            outcome?.deletedCount ? '已导入包裹，并自动删除原图' : '已成功导入包裹'
+          );
+        } else {
+          showNoticeToast('已成功导入包裹');
+        }
+        setActiveTab('packages');
+      } else {
+        showNoticeToast('该取件码已在列表中');
+      }
+    } catch (err) {
+      showNoticeToast(err instanceof Error ? err.message : '仍未提取到取件码，可尝试手动填写');
+    }
+  };
+
   const hasActiveSearchOrFilter =
     Boolean(searchInput.trim()) ||
     courierFilter !== 'all' ||
@@ -371,7 +649,7 @@ const App: React.FC = () => {
     searchQuery.trim() || courierFilter !== 'all'
       ? '试试调整搜索词或快递筛选条件。'
       : filter === 'active'
-        ? '粘贴取件短信或读取手机短信即可集中管理。'
+        ? '切换到下方「手动导入」，或直接分享截图到取件助手。'
         : '标记已取件后，记录会在这里保留 3 天。';
 
   if (showOnboarding) {
@@ -381,332 +659,268 @@ const App: React.FC = () => {
   return (
     <div className="min-h-screen pb-safe transition-colors duration-200 bg-[#F3F5F9] dark:bg-[#090D16]">
       <div className="max-w-2xl mx-auto min-h-screen flex flex-col">
-        {/* 极简两层顶栏 + 滑动胶囊分段器 */}
-        <header className="sticky top-0 z-10 px-4 pt-safe-top pb-3 glass-panel">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0">
-              <img
-                src="/logo.svg"
-                alt="取件助手"
-                className="w-8 h-8 rounded-xl shadow-sm flex-shrink-0"
-                decoding="async"
-              />
-              <div className="min-w-0">
-                <h1 className="text-[19px] font-bold text-slate-900 dark:text-white tracking-tight leading-tight whitespace-nowrap">
-                  取件助手
-                </h1>
-                {isNative && (isAutoImporting || autoImportNotice) && (
-                  <p className="text-[11px] text-blue-600 dark:text-blue-400 font-medium truncate">
-                    {isAutoImporting ? '正在自动识别短信…' : autoImportNotice}
-                  </p>
-                )}
-              </div>
-            </div>
-
-            <div className="flex items-center gap-1 sm:gap-1.5 flex-shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowFilterPanel((prev) => !prev)}
-                aria-label="搜索与筛选"
-                title="搜索与筛选"
-                className={`relative w-8 h-8 rounded-full flex items-center justify-center active-scale transition-colors ${
-                  showFilterPanel || hasActiveSearchOrFilter
-                    ? 'bg-blue-100 text-blue-600 dark:bg-blue-950/70 dark:text-blue-400'
-                    : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700'
-                }`}
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                  className="w-4 h-4"
-                >
-                  <path
-                    fillRule="evenodd"
-                    d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z"
-                    clipRule="evenodd"
+        {activeTab === 'packages' && (
+          <>
+            {/* 极简待取包裹顶栏：只保留标题、搜索与多选 */}
+            <header className="sticky top-0 z-10 px-4 pt-safe-top pb-3 glass-panel">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <img
+                    src="/logo.svg"
+                    alt="取件助手"
+                    className="w-8 h-8 rounded-xl shadow-sm flex-shrink-0"
+                    decoding="async"
                   />
-                </svg>
-                {hasActiveSearchOrFilter && !showFilterPanel && (
-                  <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-blue-600" />
-                )}
-              </button>
+                  <div className="min-w-0">
+                    <h1 className="text-[19px] font-bold text-slate-900 dark:text-white tracking-tight leading-tight whitespace-nowrap">
+                      取件助手
+                    </h1>
+                    {isNative && (isAutoImporting || autoImportNotice) && (
+                      <p className="text-[11px] text-blue-600 dark:text-blue-400 font-medium truncate">
+                        {isAutoImporting ? '正在自动识别短信…' : autoImportNotice}
+                      </p>
+                    )}
+                  </div>
+                </div>
 
-              <button
-                type="button"
-                onClick={() => setIsHeatmapOpen(true)}
-                aria-label="取件频次统计"
-                title="取件频次统计"
-                className="w-8 h-8 rounded-full flex items-center justify-center bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700 active-scale"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                  className="w-4 h-4"
-                >
-                  <path d="M15.5 2A1.5 1.5 0 0014 3.5v13a1.5 1.5 0 001.5 1.5h1a1.5 1.5 0 001.5-1.5v-13A1.5 1.5 0 0016.5 2h-1zM9.5 6A1.5 1.5 0 008 7.5v9A1.5 1.5 0 009.5 18h1a1.5 1.5 0 001.5-1.5v-9A1.5 1.5 0 0010.5 6h-1zM3.5 10A1.5 1.5 0 002 11.5v5A1.5 1.5 0 003.5 18h1A1.5 1.5 0 006 16.5v-5A1.5 1.5 0 004.5 10h-1z" />
-                </svg>
-              </button>
-
-              <button
-                type="button"
-                onClick={handleOpenUpdateModal}
-                aria-label="检查更新"
-                title={hasAvailableUpdate && releaseInfo ? `发现新版本 v${releaseInfo.version}` : '检查更新'}
-                className={`relative w-8 h-8 rounded-full flex items-center justify-center active-scale transition-colors ${
-                  hasAvailableUpdate
-                    ? 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 border border-blue-200 dark:border-blue-800'
-                    : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700'
-                }`}
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                  className="w-4 h-4"
-                >
-                  <path
-                    fillRule="evenodd"
-                    d="M10 17a.75.75 0 01-.75-.75V5.612L5.29 9.77a.75.75 0 01-1.08-1.04l5.25-5.5a.75.75 0 011.08 0l5.25 5.5a.75.75 0 11-1.08 1.04l-3.96-4.158V16.25A.75.75 0 0110 17z"
-                    clipRule="evenodd"
-                  />
-                </svg>
-                {hasAvailableUpdate && (
-                  <span className="absolute top-0.5 right-0.5 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-slate-900" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleTheme}
-                aria-label={isDarkMode ? '切换亮色模式' : '切换暗色模式'}
-                title={isDarkMode ? '切换亮色模式' : '切换暗色模式'}
-                className="w-8 h-8 rounded-full flex items-center justify-center bg-white dark:bg-slate-800 text-slate-600 dark:text-amber-400 border border-slate-200/70 dark:border-slate-700 active-scale"
-              >
-                {isDarkMode ? (
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                    className="w-4 h-4"
-                  >
-                    <path d="M10 2a.75.75 0 01.75.75v1.5a.75.75 0 01-1.5 0v-1.5A.75.75 0 0110 2zM10 15a.75.75 0 01.75.75v1.5a.75.75 0 01-1.5 0v-1.5A.75.75 0 0110 15zM10 7a3 3 0 100 6 3 3 0 000-6zM15.657 5.404a.75.75 0 10-1.06-1.06l-1.061 1.06a.75.75 0 001.06 1.06l1.06-1.06zM6.464 14.596a.75.75 0 10-1.06-1.06l-1.06 1.06a.75.75 0 001.06 1.06l1.06-1.06zM18 10a.75.75 0 01-.75.75h-1.5a.75.75 0 010-1.5h1.5A.75.75 0 0118 10zM5 10a.75.75 0 01-.75.75h-1.5a.75.75 0 010-1.5h1.5A.75.75 0 015 10zM14.596 15.657a.75.75 0 001.06-1.06l-1.06-1.061a.75.75 0 10-1.06 1.06l1.06 1.06zM5.404 6.464a.75.75 0 001.06-1.06l-1.06-1.06a.75.75 0 10-1.061 1.06l1.06 1.06z" />
-                  </svg>
-                ) : (
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                    className="w-4 h-4"
-                  >
-                    <path
-                      fillRule="evenodd"
-                      d="M7.455 2.004a.75.75 0 01.26.77 7 7 0 009.958 7.967.75.75 0 011.067.853A8.5 8.5 0 116.647 1.921a.75.75 0 01.808.083z"
-                      clipRule="evenodd"
-                    />
-                  </svg>
-                )}
-              </button>
-
-              {isNative && (
-                <button
-                  type="button"
-                  onClick={() => setIsSmsModalOpen(true)}
-                  aria-label="从短信导入"
-                  title="从短信导入"
-                  className="w-8 h-8 rounded-full flex items-center justify-center bg-emerald-500 text-white shadow-sm shadow-emerald-500/25 active-scale"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 20 20"
-                    fill="currentColor"
-                    className="w-4 h-4"
-                  >
-                    <path d="M3 4a2 2 0 00-2 2v1.161l8.441 4.221a1.25 1.25 0 001.118 0L19 7.162V6a2 2 0 00-2-2H3z" />
-                    <path d="M19 8.839l-7.77 3.885a2.75 2.75 0 01-2.46 0L1 8.839V14a2 2 0 002 2h14a2 2 0 002-2V8.839z" />
-                  </svg>
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setIsAddModalOpen(true)}
-                aria-label="新增取件"
-                title="新增取件"
-                className="w-8 h-8 bg-blue-600 rounded-full flex items-center justify-center text-white shadow-sm shadow-blue-500/25 active-scale"
-              >
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  viewBox="0 0 20 20"
-                  fill="currentColor"
-                  className="w-4 h-4"
-                >
-                  <path d="M10.75 4.75a.75.75 0 00-1.5 0v4.5h-4.5a.75.75 0 000 1.5h4.5v4.5a.75.75 0 001.5 0v-4.5h4.5a.75.75 0 000-1.5h-4.5v-4.5z" />
-                </svg>
-              </button>
-            </div>
-          </div>
-
-          <div className="mt-3 flex items-center gap-2">
-            <div className="relative flex-1 bg-slate-200/75 dark:bg-slate-800/80 p-1 rounded-xl flex">
-              <div
-                className="absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-white dark:bg-slate-700 shadow-sm transition-transform duration-200 ease-out"
-                style={{ transform: filter === 'history' ? 'translateX(100%)' : 'translateX(0%)' }}
-                aria-hidden="true"
-              />
-              <button
-                type="button"
-                onClick={() => setFilter('active')}
-                className={`relative z-10 flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors duration-150 ${
-                  filter === 'active'
-                    ? 'text-slate-900 dark:text-white'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                待取件 ({activeCount})
-              </button>
-              <button
-                type="button"
-                onClick={() => setFilter('history')}
-                className={`relative z-10 flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors duration-150 ${
-                  filter === 'history'
-                    ? 'text-slate-900 dark:text-white'
-                    : 'text-slate-500 dark:text-slate-400'
-                }`}
-              >
-                已取件 ({historyCount})
-              </button>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleToggleSelectionMode}
-              className={`px-3 py-2 rounded-xl text-xs font-semibold transition-colors active-scale ${
-                selectionMode
-                  ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/20'
-                  : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700'
-              }`}
-            >
-              {selectionMode ? '完成' : '多选'}
-            </button>
-          </div>
-
-          <PackageListToolbar
-            searchQuery={searchInput}
-            onSearchQueryChange={handleSearchQueryChange}
-            courierFilter={courierFilter}
-            onCourierFilterChange={setCourierFilter}
-            courierOptions={courierOptions}
-            sortBy={sortBy}
-            onSortByChange={setSortBy}
-            sortDirection={sortDirection}
-            onToggleSortDirection={() =>
-              setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))
-            }
-            selectionMode={selectionMode}
-            selectedCount={selectedIds.size}
-            onBatchPickUp={handleBatchPickUp}
-            onBatchDelete={() => setBatchDeleteConfirmOpen(true)}
-            onSelectAll={handleSelectAllVisible}
-            onClearSelection={handleClearSelection}
-            showFilterPanel={showFilterPanel}
-          />
-        </header>
-
-        <main className="px-4 pt-3.5 pb-28 flex-1">
-          {showUpdateBanner && releaseInfo && (
-            <div className="mb-3 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-3.5 py-2.5 shadow-sm shadow-blue-500/20 flex items-center justify-between gap-2 animate-fade-in">
-              <button
-                type="button"
-                onClick={handleOpenUpdateModal}
-                className="flex items-center gap-2 min-w-0 flex-1 text-left"
-              >
-                <span className="px-1.5 py-0.5 rounded-md bg-white/20 text-[10px] font-bold flex-shrink-0">
-                  新版本
-                </span>
-                <span className="text-xs font-semibold truncate">
-                  v{releaseInfo.version} 已发布，点击立即更新
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={dismissBanner}
-                aria-label="关闭更新提示"
-                className="w-6 h-6 rounded-full hover:bg-white/15 flex items-center justify-center text-white/85 flex-shrink-0"
-              >
-                ×
-              </button>
-            </div>
-          )}
-
-          {sortedPackages.length === 0 ? (
-            <div className="flex flex-col items-center justify-center py-16 text-center animate-fade-in">
-              <div className="w-20 h-20 bg-white dark:bg-slate-800/80 rounded-3xl flex items-center justify-center mb-4 text-blue-500/80 dark:text-blue-400 shadow-sm border border-slate-200/60 dark:border-slate-800">
-                <svg
-                  xmlns="http://www.w3.org/2000/svg"
-                  fill="none"
-                  viewBox="0 0 24 24"
-                  strokeWidth={1.5}
-                  stroke="currentColor"
-                  className="w-9 h-9"
-                >
-                  <path
-                    strokeLinecap="round"
-                    strokeLinejoin="round"
-                    d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5m8.25 3.251l4.286 4.286m-4.286-4.286L7.964 15.25m4.286-4.286V2.25"
-                  />
-                </svg>
-              </div>
-              <h3 className="text-lg font-semibold text-slate-900 dark:text-white">{emptyTitle}</h3>
-              <p className="text-slate-500 dark:text-slate-400 mt-1.5 text-sm max-w-[250px]">
-                {emptyDescription}
-              </p>
-
-              {filter === 'active' && !searchQuery.trim() && courierFilter === 'all' && (
-                <div className="mt-5 flex items-center gap-2.5">
+                <div className="flex items-center gap-1.5 flex-shrink-0">
                   <button
                     type="button"
-                    onClick={() => setIsAddModalOpen(true)}
-                    className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/20 active-scale"
+                    onClick={() => setShowFilterPanel((prev) => !prev)}
+                    aria-label="搜索与筛选"
+                    title="搜索与筛选"
+                    className={`relative w-8 h-8 rounded-full flex items-center justify-center active-scale transition-colors ${
+                      showFilterPanel || hasActiveSearchOrFilter
+                        ? 'bg-blue-100 text-blue-600 dark:bg-blue-950/70 dark:text-blue-400'
+                        : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700'
+                    }`}
                   >
-                    粘贴短信 / 手动添加
-                  </button>
-                  {isNative && (
-                    <button
-                      type="button"
-                      onClick={() => setIsSmsModalOpen(true)}
-                      className="px-4 py-2 rounded-xl bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-semibold active-scale"
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      viewBox="0 0 20 20"
+                      fill="currentColor"
+                      className="w-4 h-4"
                     >
-                      从手机短信读取
-                    </button>
-                  )}
+                      <path
+                        fillRule="evenodd"
+                        d="M9 3.5a5.5 5.5 0 100 11 5.5 5.5 0 000-11zM2 9a7 7 0 1112.452 4.391l3.328 3.329a.75.75 0 11-1.06 1.06l-3.329-3.328A7 7 0 012 9z"
+                        clipRule="evenodd"
+                      />
+                    </svg>
+                    {hasActiveSearchOrFilter && !showFilterPanel && (
+                      <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-blue-600" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="mt-3 flex items-center gap-2">
+                <div className="relative flex-1 bg-slate-200/75 dark:bg-slate-800/80 p-1 rounded-xl flex">
+                  <div
+                    className="absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg bg-white dark:bg-slate-700 shadow-sm transition-transform duration-200 ease-out"
+                    style={{
+                      transform: filter === 'history' ? 'translateX(100%)' : 'translateX(0%)',
+                    }}
+                    aria-hidden="true"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFilter('active')}
+                    className={`relative z-10 flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors duration-150 ${
+                      filter === 'active'
+                        ? 'text-slate-900 dark:text-white'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    待取件 ({activeCount})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilter('history')}
+                    className={`relative z-10 flex-1 py-1.5 text-xs font-semibold rounded-lg transition-colors duration-150 ${
+                      filter === 'history'
+                        ? 'text-slate-900 dark:text-white'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    已取件 ({historyCount})
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleToggleSelectionMode}
+                  className={`px-3 py-2 rounded-xl text-xs font-semibold transition-colors active-scale ${
+                    selectionMode
+                      ? 'bg-blue-600 text-white shadow-sm shadow-blue-500/20'
+                      : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700'
+                  }`}
+                >
+                  {selectionMode ? '完成' : '多选'}
+                </button>
+              </div>
+
+              <PackageListToolbar
+                searchQuery={searchInput}
+                onSearchQueryChange={handleSearchQueryChange}
+                courierFilter={courierFilter}
+                onCourierFilterChange={setCourierFilter}
+                courierOptions={courierOptions}
+                sortBy={sortBy}
+                onSortByChange={setSortBy}
+                sortDirection={sortDirection}
+                onToggleSortDirection={() =>
+                  setSortDirection((prev) => (prev === 'asc' ? 'desc' : 'asc'))
+                }
+                selectionMode={selectionMode}
+                selectedCount={selectedIds.size}
+                onBatchPickUp={handleBatchPickUp}
+                onBatchDelete={() => setBatchDeleteConfirmOpen(true)}
+                onSelectAll={handleSelectAllVisible}
+                onClearSelection={handleClearSelection}
+                showFilterPanel={showFilterPanel}
+              />
+            </header>
+
+            <main className="px-4 pt-3.5 pb-28 flex-1">
+              {showUpdateBanner && releaseInfo && (
+                <div className="mb-3 rounded-2xl bg-gradient-to-r from-blue-600 to-indigo-600 text-white px-3.5 py-2.5 shadow-sm shadow-blue-500/20 flex items-center justify-between gap-2 animate-fade-in">
+                  <button
+                    type="button"
+                    onClick={handleOpenUpdateModal}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                  >
+                    <span className="px-1.5 py-0.5 rounded-md bg-white/20 text-[10px] font-bold flex-shrink-0">
+                      新版本
+                    </span>
+                    <span className="text-xs font-semibold truncate">
+                      v{releaseInfo.version} 已发布，点击立即更新
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={dismissBanner}
+                    aria-label="关闭更新提示"
+                    className="w-6 h-6 rounded-full hover:bg-white/15 flex items-center justify-center text-white/85 flex-shrink-0"
+                  >
+                    ×
+                  </button>
                 </div>
               )}
+
+              {sortedPackages.length === 0 ? (
+                <div className="flex flex-col items-center justify-center py-16 text-center animate-fade-in">
+                  <div className="w-20 h-20 bg-white dark:bg-slate-800/80 rounded-3xl flex items-center justify-center mb-4 text-blue-500/80 dark:text-blue-400 shadow-sm border border-slate-200/60 dark:border-slate-800">
+                    <svg
+                      xmlns="http://www.w3.org/2000/svg"
+                      fill="none"
+                      viewBox="0 0 24 24"
+                      strokeWidth={1.5}
+                      stroke="currentColor"
+                      className="w-9 h-9"
+                    >
+                      <path
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        d="M20.25 7.5l-.625 10.632a2.25 2.25 0 01-2.247 2.118H6.622a2.25 2.25 0 01-2.247-2.118L3.75 7.5m8.25 3.251l4.286 4.286m-4.286-4.286L7.964 15.25m4.286-4.286V2.25"
+                      />
+                    </svg>
+                  </div>
+                  <h3 className="text-lg font-semibold text-slate-900 dark:text-white">
+                    {emptyTitle}
+                  </h3>
+                  <p className="text-slate-500 dark:text-slate-400 mt-1.5 text-sm max-w-[260px]">
+                    {emptyDescription}
+                  </p>
+
+                  {filter === 'active' && !searchQuery.trim() && courierFilter === 'all' && (
+                    <div className="mt-5 flex items-center justify-center flex-wrap gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setImportSubTab(isNative ? 'ocr' : 'sms');
+                          setActiveTab('import');
+                        }}
+                        className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-semibold shadow-sm shadow-blue-500/20 active-scale"
+                      >
+                        去导入取件码
+                      </button>
+                      {isNative && (
+                        <button
+                          type="button"
+                          onClick={() => setIsSmsModalOpen(true)}
+                          className="px-4 py-2 rounded-xl bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 text-xs font-semibold active-scale"
+                        >
+                          读取手机短信
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <div key={filter}>
+                  {sortedPackages.map((pkg, index) => (
+                    <PackageCard
+                      key={pkg.id}
+                      pkg={pkg}
+                      index={index}
+                      onToggleStatus={togglePackageStatus}
+                      onDelete={handleDeleteRequest}
+                      onEdit={setEditingPackage}
+                      onCopySuccess={handleCopySuccess}
+                      selectionMode={selectionMode}
+                      selected={selectedIds.has(pkg.id)}
+                      onToggleSelect={togglePackageSelection}
+                    />
+                  ))}
+                </div>
+              )}
+            </main>
+          </>
+        )}
+
+        {activeTab === 'import' && (
+          <ImportTabView
+            subTab={importSubTab}
+            onSubTabChange={setImportSubTab}
+            prefillText={importPrefillText}
+            onClearPrefillText={() => setImportPrefillText('')}
+            onImportBatch={addPackagesBatch}
+            onOpenSmsImport={() => setIsSmsModalOpen(true)}
+            onJumpToPackages={() => {
+              setFilter('active');
+              setActiveTab('packages');
+            }}
+            onShowNotice={showNoticeToast}
+          />
+        )}
+
+        {activeTab === 'settings' && (
+          <SettingsStatsView
+            packages={statPackages}
+            onCopySuccess={handleCopySuccess}
+            isDarkMode={isDarkMode}
+            onToggleTheme={toggleTheme}
+            currentVersion={currentVersion}
+            hasAvailableUpdate={hasAvailableUpdate}
+            newVersionTag={releaseInfo?.version}
+            onOpenUpdateModal={handleOpenUpdateModal}
+          />
+        )}
+
+        {/* 分享 OCR 识别中浮层 */}
+        {shareProcessingText && (
+          <div className="fixed top-safe-top inset-x-4 mt-3 z-40 flex justify-center pointer-events-none">
+            <div className="px-4 py-2.5 rounded-full bg-slate-900/95 dark:bg-slate-800 text-white text-xs font-semibold shadow-lg flex items-center gap-2">
+              <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+              <span>{shareProcessingText}</span>
             </div>
-          ) : (
-            <div key={filter}>
-              {sortedPackages.map((pkg, index) => (
-                <PackageCard
-                  key={pkg.id}
-                  pkg={pkg}
-                  index={index}
-                  onToggleStatus={togglePackageStatus}
-                  onDelete={handleDeleteRequest}
-                  onEdit={setEditingPackage}
-                  onCopySuccess={handleCopySuccess}
-                  selectionMode={selectionMode}
-                  selected={selectedIds.has(pkg.id)}
-                  onToggleSelect={togglePackageSelection}
-                />
-              ))}
-            </div>
-          )}
-        </main>
+          </div>
+        )}
 
         {/* 复制成功轻提示 */}
         {copyToastCode && !undoState && (
-          <div className="fixed bottom-6 inset-x-4 z-40 flex justify-center pointer-events-none">
+          <div className="fixed bottom-20 inset-x-4 z-40 flex justify-center pointer-events-none">
             <div className="px-4 py-2.5 rounded-full bg-emerald-600 text-white text-xs font-semibold shadow-lg shadow-emerald-600/25 flex items-center gap-1.5 animate-toast-up">
               <svg
                 xmlns="http://www.w3.org/2000/svg"
@@ -725,9 +939,18 @@ const App: React.FC = () => {
           </div>
         )}
 
+        {/* 操作结果提示 */}
+        {actionToast && !copyToastCode && !undoState && (
+          <div className="fixed bottom-20 inset-x-4 z-40 flex justify-center pointer-events-none">
+            <div className="px-4 py-2.5 rounded-full bg-slate-900 dark:bg-slate-800 text-white text-xs font-semibold shadow-lg animate-toast-up max-w-md truncate">
+              {actionToast}
+            </div>
+          </div>
+        )}
+
         {/* Snackbar 撤销浮层 */}
         {undoState && (
-          <div className="fixed bottom-6 inset-x-4 z-40 flex justify-center pointer-events-none">
+          <div className="fixed bottom-20 inset-x-4 z-40 flex justify-center pointer-events-none">
             <div className="w-full max-w-md pointer-events-auto px-4 py-3 rounded-2xl bg-slate-900 dark:bg-slate-800 text-white shadow-xl flex items-center justify-between gap-3 animate-toast-up">
               <span className="text-xs font-medium truncate">{undoState.message}</span>
               <div className="flex items-center gap-2 flex-shrink-0">
@@ -751,11 +974,144 @@ const App: React.FC = () => {
           </div>
         )}
 
-        <AddPackageModal
-          isOpen={isAddModalOpen}
-          onClose={() => setIsAddModalOpen(false)}
-          onAddBatch={addPackagesBatch}
-        />
+        {/* 底部三 Tab 平行导航栏 */}
+        <nav
+          aria-label="主导航"
+          className="fixed bottom-0 inset-x-0 z-20 glass-panel border-t border-slate-200/70 dark:border-slate-800/80 pb-safe"
+        >
+          <div className="max-w-2xl mx-auto grid grid-cols-3 h-14">
+            <button
+              type="button"
+              onClick={() => setActiveTab('packages')}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                activeTab === 'packages'
+                  ? 'text-blue-600 dark:text-blue-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                className="w-5 h-5"
+              >
+                <path d="M10.75 16.82A7.462 7.462 0 0115 15.5c.71 0 1.396.098 2.046.282A.75.75 0 0018 15.06v-11a.75.75 0 00-.546-.721A9.006 9.006 0 0015 3a8.963 8.963 0 00-4.25 1.065V16.82zM9.25 4.065A8.963 8.963 0 005 3c-.85 0-1.673.118-2.454.339A.75.75 0 002 4.06v11a.75.75 0 00.954.721A7.506 7.506 0 015 15.5c1.579 0 3.042.487 4.25 1.32V4.065z" />
+              </svg>
+              <span>待取包裹</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('import')}
+              className={`flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                activeTab === 'import'
+                  ? 'text-blue-600 dark:text-blue-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <svg
+                xmlns="http://www.w3.org/2000/svg"
+                viewBox="0 0 20 20"
+                fill="currentColor"
+                className="w-5 h-5"
+              >
+                <path
+                  fillRule="evenodd"
+                  d="M10 18a8 8 0 100-16 8 8 0 000 16zm.75-11.25a.75.75 0 00-1.5 0v2.5h-2.5a.75.75 0 000 1.5h2.5v2.5a.75.75 0 001.5 0v-2.5h2.5a.75.75 0 000-1.5h-2.5v-2.5z"
+                  clipRule="evenodd"
+                />
+              </svg>
+              <span>手动导入</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('settings')}
+              className={`relative flex flex-col items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors ${
+                activeTab === 'settings'
+                  ? 'text-blue-600 dark:text-blue-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <div className="relative">
+                <svg
+                  xmlns="http://www.w3.org/2000/svg"
+                  viewBox="0 0 20 20"
+                  fill="currentColor"
+                  className="w-5 h-5"
+                >
+                  <path
+                    fillRule="evenodd"
+                    d="M7.84 1.804A1 1 0 018.82 1h2.36a1 1 0 01.98.804l.331 1.652a6.993 6.993 0 011.929 1.115l1.598-.54a1 1 0 011.186.447l1.18 2.044a1 1 0 01-.205 1.251l-1.267 1.113a7.047 7.047 0 010 2.228l1.267 1.113a1 1 0 01.206 1.25l-1.18 2.045a1 1 0 01-1.187.447l-1.598-.54a6.993 6.993 0 01-1.929 1.115l-.33 1.652a1 1 0 01-.98.804H8.82a1 1 0 01-.98-.804l-.331-1.652a6.993 6.993 0 01-1.929-1.115l-1.598.54a1 1 0 01-1.186-.447l-1.18-2.044a1 1 0 01.205-1.251l1.267-1.114a7.05 7.05 0 010-2.227L1.821 7.773a1 1 0 01-.206-1.25l1.18-2.045a1 1 0 011.187-.447l1.598.54A6.993 6.993 0 017.51 3.456l.33-1.652zM10 13a3 3 0 100-6 3 3 0 000 6z"
+                    clipRule="evenodd"
+                  />
+                </svg>
+                {hasAvailableUpdate && (
+                  <span className="absolute -top-0.5 -right-1 w-2 h-2 rounded-full bg-rose-500 ring-2 ring-white dark:ring-slate-900" />
+                )}
+              </div>
+              <span>设置与统计</span>
+            </button>
+          </div>
+        </nav>
+
+        {/* 分享图片未提取出取件码时的轻量复核弹层 */}
+        <BottomSheet
+          isOpen={Boolean(shareReview)}
+          onClose={() => setShareReview(null)}
+          maxHeightClass="max-h-[75vh]"
+        >
+          {shareReview && (
+            <div className="px-5 pb-6 space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                  分享图片识别结果核对
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShareReview(null)}
+                  aria-label="关闭复核弹窗"
+                  className="w-7 h-7 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center"
+                >
+                  ×
+                </button>
+              </div>
+              <p className="text-xs text-rose-600 dark:text-rose-300">{shareReview.errorMessage}</p>
+              <textarea
+                value={shareReview.text}
+                onChange={(e) =>
+                  setShareReview((prev) => (prev ? { ...prev, text: e.target.value } : null))
+                }
+                rows={4}
+                placeholder="OCR 识别到的文本…"
+                className="w-full p-3 text-xs leading-relaxed rounded-xl bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-white outline-none focus:border-blue-500"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleShareReviewImport()}
+                  disabled={!shareReview.text.trim()}
+                  className="flex-1 py-2.5 rounded-xl bg-blue-600 text-white text-xs font-semibold disabled:opacity-40"
+                >
+                  重新提取并导入
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const text = shareReview.text;
+                    setShareReview(null);
+                    setImportPrefillText(text);
+                    setImportSubTab('manual');
+                    setActiveTab('import');
+                  }}
+                  className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-semibold"
+                >
+                  手动填写
+                </button>
+              </div>
+            </div>
+          )}
+        </BottomSheet>
 
         <EditPackageModal
           pkg={editingPackage}
@@ -768,13 +1124,6 @@ const App: React.FC = () => {
           onClose={() => setIsSmsModalOpen(false)}
           onImportBatch={addPackagesBatch}
           existingPickupCodes={existingPickupCodes}
-        />
-
-        <PickupHeatmapModal
-          isOpen={isHeatmapOpen}
-          onClose={() => setIsHeatmapOpen(false)}
-          packages={statPackages}
-          onCopySuccess={handleCopySuccess}
         />
 
         <UpdateModal

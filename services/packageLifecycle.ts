@@ -27,6 +27,8 @@ export interface MergePackagesResult {
   addedCount: number;
   updatedCount: number;
   skippedCount: number;
+  addedIds: string[];
+  updatedIds: string[];
 }
 
 const resolveLegacyStatus = (record: LegacyPackageRecord): PackageStatus => {
@@ -207,6 +209,8 @@ export const mergeIncomingPackages = (
   let addedCount = 0;
   let updatedCount = 0;
   let skippedCount = 0;
+  const addedIds: string[] = [];
+  const updatedIds: string[] = [];
 
   for (const item of incomingList) {
     const incomingCode = normalizePickupCode(item.info.pickupCode);
@@ -285,6 +289,7 @@ export const mergeIncomingPackages = (
           sender: shouldUpgradeSender ? item.sender : existing.sender,
         };
         updatedCount += 1;
+        updatedIds.push(existing.id);
       } else {
         skippedCount += 1;
       }
@@ -308,6 +313,7 @@ export const mergeIncomingPackages = (
 
     working.unshift(newPackage);
     addedCount += 1;
+    addedIds.push(newPackage.id);
   }
 
   return {
@@ -315,5 +321,7 @@ export const mergeIncomingPackages = (
     addedCount,
     updatedCount,
     skippedCount,
+    addedIds,
+    updatedIds,
   };
 };

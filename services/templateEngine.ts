@@ -25,10 +25,17 @@ function cleanLocation(location: string): string {
 }
 
 export function matchTemplates(text: string, senderHint?: string): TemplateMatchResult {
-  const candidates = getCandidateTemplates(text, senderHint);
+  const { matchedTemplates, restTemplates } = getCandidateTemplates(text, senderHint);
 
-  for (const template of candidates) {
-    const result = tryMatchTemplate(text, template);
+  for (const template of matchedTemplates) {
+    const result = tryMatchTemplate(text, template, true);
+    if (result.matched) {
+      return result;
+    }
+  }
+
+  for (const template of restTemplates) {
+    const result = tryMatchTemplate(text, template, false);
     if (result.matched) {
       return result;
     }
@@ -37,10 +44,13 @@ export function matchTemplates(text: string, senderHint?: string): TemplateMatch
   return { matched: false };
 }
 
-function getCandidateTemplates(text: string, senderHint?: string): CourierTemplate[] {
+function getCandidateTemplates(
+  text: string,
+  senderHint?: string
+): { matchedTemplates: CourierTemplate[]; restTemplates: CourierTemplate[] } {
   const senderMatched: CourierTemplate[] = [];
   const bodyMatched: CourierTemplate[] = [];
-  const rest: CourierTemplate[] = [];
+  const restTemplates: CourierTemplate[] = [];
 
   for (const template of COURIER_TEMPLATES) {
     const matchesSender =
@@ -55,14 +65,21 @@ function getCandidateTemplates(text: string, senderHint?: string): CourierTempla
     } else if (bodyContainsCourier) {
       bodyMatched.push(template);
     } else {
-      rest.push(template);
+      restTemplates.push(template);
     }
   }
 
-  return [...senderMatched, ...bodyMatched, ...rest];
+  return {
+    matchedTemplates: [...senderMatched, ...bodyMatched],
+    restTemplates,
+  };
 }
 
-function tryMatchTemplate(text: string, template: CourierTemplate): TemplateMatchResult {
+function tryMatchTemplate(
+  text: string,
+  template: CourierTemplate,
+  trustCourierBrand: boolean
+): TemplateMatchResult {
   for (const bodyPattern of template.bodyPatterns) {
     const match = bodyPattern.pattern.exec(text);
     if (!match) continue;
@@ -95,7 +112,7 @@ function tryMatchTemplate(text: string, template: CourierTemplate): TemplateMatc
       pickupCodes,
       location: resolvedLocation,
       address: resolvedAddress,
-      courier: template.courier,
+      courier: trustCourierBrand ? template.courier : '未知',
     };
   }
 
