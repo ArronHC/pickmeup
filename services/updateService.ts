@@ -11,7 +11,7 @@ export const AUTO_CHECK_COOLDOWN_MS = 12 * 60 * 60 * 1000;
 const LAST_CHECK_TS_KEY = 'pickmeup_update_last_check_ts';
 const IGNORED_VERSION_KEY = 'pickmeup_update_ignored_version';
 const CHECK_TIMEOUT_MS = 10000;
-const FALLBACK_APP_VERSION = '1.5.1';
+const FALLBACK_APP_VERSION = '1.6.0';
 
 export interface ParsedVersion {
   major: number;
